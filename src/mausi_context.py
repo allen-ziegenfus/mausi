@@ -122,14 +122,16 @@ def fetch_mail_sync(hard=False):
     return {"at": start, "seconds": round(time.time() - start, 1)}, None
 
 
-def fetch_reminders(hard=False):
-    """The reminders commands' output merged: {"items": [...], "digests":
-    [{"title", "lines"}]}; each item knows its command ("source": its index),
-    items without an id or title are left out. One that fails leaves the
-    others' items, and an error."""
-    fields = ("id", "title", "group", "due", "priority", "note", "url")
+ITEM_FIELDS = ("id", "title", "detail", "group", "due", "priority", "note", "url")
+
+
+def fetch_items(cmds, default_title):
+    """What item commands print (the reminders format, also [sections]),
+    merged: {"items": [...], "digests": [{"title", "lines"}]}; each item knows
+    its command ("source": its index), items without an id or title are left
+    out. One that fails leaves the others' items, and an error."""
     out, errors = {"items": [], "digests": []}, []
-    for n, cmd in enumerate(REMINDERS_CMDS):
+    for n, cmd in enumerate(cmds):
         name = os.path.basename(cmd[0])
         try:
             data = cfg.clean(json.loads(run(cmd, 60) or ""))
@@ -140,15 +142,38 @@ def fetch_reminders(hard=False):
         if not isinstance(items, list):
             errors.append(f"{name}: no items list")
             continue
+        if data.get("error"):  # the command's own complaint, shown with whatever items it has
+            errors.append(f"{name}: {str(data['error'])[:120]}")
         keep = [i for i in items if isinstance(i, dict) and i.get("id") and i.get("title")]
-        out["items"] += [dict({k: str(i.get(k) or "") for k in fields}, source=n) for i in keep]
+        out["items"] += [dict({k: str(i.get(k) or "") for k in ITEM_FIELDS}, source=n) for i in keep]
         if isinstance(data.get("digest"), list) and data["digest"]:  # what the command gives triage
-            out["digests"].append({"title": str(data.get("digest_title") or "Reminders"),
+            out["digests"].append({"title": str(data.get("digest_title") or default_title),
                                    "lines": [str(x) for x in data["digest"]]})
-    out["items"].sort(key=lambda r: (not r["due"], r["due"], r["group"], r["title"].lower()))
     if errors and not out["items"]:
         return None, "; ".join(errors)
     return out, ("; ".join(errors) or None)
+
+
+def fetch_reminders(hard=False):
+    """The reminders commands' output, due first."""
+    out, error = fetch_items(REMINDERS_CMDS, "Reminders")
+    if out:
+        out["items"].sort(key=lambda r: (not r["due"], r["due"], r["group"], r["title"].lower()))
+    return out, error
+
+
+def section_fetch(key, conf):
+    """The fetch for a [sections.<key>] section. triage = true: its items go
+    to triage too, unless the command hands over its own digest."""
+    def fetch(hard=False):
+        out, error = fetch_items([conf["command"]], conf["title"])
+        if out and conf["triage"] and not out["digests"] and out["items"]:
+            out["digests"].append({"title": conf["title"], "lines": [
+                " · ".join(x for x in (i["title"], i["detail"], i["group"], i["due"] and f"due {i['due']}",
+                                       i["priority"] and f"priority {i['priority']}", i["url"]) if x)
+                for i in out["items"]]})
+        return out, error
+    return fetch
 
 
 def git(path, *args, timeout=5):
@@ -514,6 +539,9 @@ SOURCES = {
     "triage": (fetch_triage, 60, bool(cfg.get("triage", "enabled"))),
     "standup": (fetch_standup, 60, bool(cfg.get("standup", "enabled")) and cfg.BOARD),
 }
+# [sections.<key>]: one source each, "section:<key>"
+CUSTOM_SECTIONS = cfg.custom_sections()
+SOURCES.update({f"section:{key}": (section_fetch(key, conf), conf["every"], True) for key, conf in CUSTOM_SECTIONS.items()})
 
 
 # --- the file ---------------------------------------------------------------

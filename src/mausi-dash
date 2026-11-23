@@ -202,6 +202,8 @@ REMINDERS_MAX = 8  # due reminders in the dashboard; zoom shows them all
 reminders = None  # the reminders command's output: {"items": [...]} (due ones here, all in zoom)
 REMINDERS_CMDS = cfg.reminders_commands()  # each item says whose it is ("source"); R adds with the first
 REMINDERS_CMD = REMINDERS_CMDS[0] if REMINDERS_CMDS else []
+CUSTOM = cfg.custom_sections(clashes=True)  # [sections.<key>]: {key: {"title", "command", "every", "done", "triage"}}
+custom_data = {}  # key -> that section's command output, as reminders (None: not fetched yet)
 PIN_HEAD = "\033[1;30;43m"  # bold black on yellow, for the pinned Now tasks
 MAIL_MAX = 6  # rows in the dashboard; zoom shows them all
 activity_data = None  # {"stamps": [epoch, ...]} — today's messages I typed to Claude
@@ -2132,6 +2134,80 @@ def complete_reminder(rid, title):
     return f"done: {title[:60]}"
 
 
+def custom_lines(key, detail=False, width=None):
+    """A [sections.<key>] section: every item, the most urgent first (priority,
+    then due date); zoomed, grouped. Enter opens an item's url, d runs the
+    section's done command (if it has one) and i shows the details."""
+    conf = CUSTOM[key]
+    with lock:
+        data = custom_data.get(key)
+    head = f"{BOLD}{conf['title']}{RESET}"
+    if data is None:
+        return [(head, None)] + LOADING
+    items = data.get("items") or []
+    if data.get("error") and not items:
+        return [(f"{head} {RED}{data['error'][:80]}{RESET}", None)]
+    rank = {"high": 0, "medium": 1}
+    items = sorted(items, key=lambda r: ((r.get("group") or "") if detail else "", rank.get(r.get("priority"), 2),
+                                        not r.get("due"), r.get("due") or ""))
+    keys = " · ".join(x for x in ("d marks done" if conf["done"] else "", "" if detail else "z for all") if x)
+    lines = [(f"{head} {DIM}({len(items)}{' · ' + keys if keys else ''}){RESET}"
+              + (f" {RED}{data['error'][:60]}{RESET}" if data.get("error") else ""), None)]
+    today, now = time.strftime("%Y-%m-%d"), time.strftime("%Y-%m-%dT%H:%M")
+    dated = any(r.get("due") for r in items)
+    group = None
+    for r in items:
+        if detail and r.get("group") and r["group"] != group:
+            group = r["group"]
+            lines.append((f"  {CYAN}{group}{RESET}", None))
+        d = r.get("due") or ""
+        if not dated:
+            when = ""
+        elif not d:
+            when = " " * 6
+        elif d[:10] < today or (len(d) > 10 and d < now):
+            when = f"{RED}{(d[11:16] if d[:10] == today else d[5:10]):>5}{RESET} "
+        elif d[:10] == today:
+            when = f"{YELLOW}{(d[11:16] or 'today'):>5}{RESET} "
+        else:
+            when = f"{DIM}{d[5:10]:>5}{RESET} "
+        mark = {"high": f"{RED}!! {RESET}", "medium": f"{YELLOW}!  {RESET}"}.get(r.get("priority"), "   ")
+        extra = f"  {DIM}{r['detail']}{RESET}" if r.get("detail") else ""
+        where = f"  {DIM}{r['group']}{RESET}" if r.get("group") and not detail else ""
+        note = r.get("note") or ""
+        action = {"custom": (key, r["id"]), "custom_title": r["title"],
+                  "detail": (" · ".join(x for x in (conf["title"], r.get("group"), d.replace("T", " ")) if x),
+                             r["title"] + "".join(f"\n\n{x}" for x in (r.get("detail"), note, r.get("url")) if x)),
+                  "task_seed": {"title": r["title"], "source": key,
+                                "context": [f"From {conf['title']}: {r['title']}"
+                                            + "".join(f" — {x[:400]}" for x in (r.get("detail"), note) if x)]}}
+        if r.get("url"):
+            action["open"] = r["url"]
+        lines.append((f"  {when}{mark}{r['title']}{extra}{where}", action))
+    if not items:
+        lines.append((f"  {DIM}nothing here{RESET}", None))
+    return lines
+
+
+def complete_custom(key, rid, title):
+    """d on a [sections] item: its done command, with {id} filled in."""
+    cmd = [a.replace("{id}", rid) for a in CUSTOM[key]["done"]]
+    if "{id}" not in " ".join(CUSTOM[key]["done"]):
+        cmd.append(rid)
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return f"couldn't mark it done: {e}"[:100]
+    if r.returncode != 0:
+        return f"couldn't mark it done: {(r.stderr or r.stdout).strip()[:80]}"
+    with lock:
+        if custom_data.get(key):
+            custom_data[key]["items"] = [x for x in custom_data[key].get("items", []) if x.get("id") != rid]
+    if ctx:
+        ctx.refresh(f"section:{key}")
+    return f"done: {title[:60]}"
+
+
 def mail_search_lines():
     q = mail_search
     head = f"{BOLD}Mail{RESET} {CYAN}search “{q['query']}”{RESET}"
@@ -2741,6 +2817,8 @@ def _section_lines(name, rows, detail=False, width=None, history=False):
         return notes_lines(detail, width)
     if name == "mail":
         return mail_lines(detail, width)
+    if name in CUSTOM:
+        return custom_lines(name, detail, width)
     if name == "reminders":
         return reminder_lines(detail, width)
     if name == "projects":
@@ -2774,6 +2852,11 @@ def _section_lines(name, rows, detail=False, width=None, history=False):
 
 DEFAULT_LAYOUT = {"Now": ("you", "today", "standup", "needs", "reminders", "sessions", "projects", "pinned", "tasks", "docker", "kube"),
                   "Work": ("slack", "notifications", "mail", "notes", "prs", "boards", "jira", "jira_created", "recent")}
+assert set(DEFAULT_LAYOUT["Now"] + DEFAULT_LAYOUT["Work"]) == cfg.BUILTIN_SECTIONS
+_CLASHES = [k for k in CUSTOM if k in cfg.BUILTIN_SECTIONS]
+for _k in _CLASHES:  # a built-in section's name: the built-in one wins
+    del CUSTOM[_k]
+DEFAULT_LAYOUT["Work"] += tuple(CUSTOM)  # [sections] not placed by [layout]: at the end of Work
 # Sections whose source isn't set up are left out: the board (PRs, Jira), the
 # calendar and mail commands, and the notification log (Linux capture).
 _SOURCE = {"today": bool(cfg.get("commands", "calendar")), "mail": bool(cfg.get("commands", "mail")),
@@ -2834,12 +2917,14 @@ def read_layout(conf):
 
 
 VIEW_SECTIONS, SECTION_LIMITS, LAYOUT_PROBLEMS = read_layout(cfg.config().get("layout") or {})
+LAYOUT_PROBLEMS += [f"[sections.{k}]: {k} is a built-in section; pick another name" for k in _CLASHES]
 for _name, _cap in SECTION_LIMITS.items():
     if _name in _LIMIT_GLOBALS:
         globals()[_LIMIT_GLOBALS[_name]] = _cap
 SECTION_TITLES = {"you": "You", "today": "Today", "standup": "Standup", "needs": "Needs you", "reminders": "Reminders", "projects": "Projects", "sessions": "Sessions", "docker": "Docker", "kube": "Kubernetes",
                   "notifications": "Notifications", "slack": "Slack", "mail": "Mail", "notes": "Notes", "prs": "PRs", "boards": "Boards", "jira": "Jira: assigned to me", "jira_created": "Jira: created by me", "recent": "Recently closed", "tasks": "Tasks",
                   "pinned": "Now (pinned tasks)"}
+SECTION_TITLES.update({k: c["title"] for k, c in CUSTOM.items() if k not in SECTION_TITLES})
 
 
 def search_lines(lines, query, deep=False):
@@ -4033,6 +4118,8 @@ def on_context(name, entry):
             mail = {"unread": [], "error": error} if error or data is None else dict(data, error=None)
         elif name == "projects":
             projects_data = {"groups": [], "error": error} if error or data is None else dict(data, error=None)
+        elif name.startswith("section:") and name[8:] in CUSTOM:
+            custom_data[name[8:]] = {"items": [], "error": error} if data is None else dict(data, error=error)
         elif name == "reminders":
             # one command failing leaves the others' items, with the error shown
             reminders = {"items": [], "error": error} if data is None else dict(data, error=error)
@@ -4502,6 +4589,12 @@ def handle(ui, key, wakes):
         elif action and action.get("reminder"):
             rid, title = action["reminder"], action["reminder_title"]
             ui.confirm = (f"Mark the reminder done: {title[:80]}?", lambda: complete_reminder(rid, title))
+        elif action and action.get("custom"):
+            (key, rid), title = action["custom"], action["custom_title"]
+            if CUSTOM.get(key, {}).get("done"):
+                ui.confirm = (f"Mark done: {title[:80]}?", lambda: complete_custom(key, rid, title))
+            else:
+                ui.say(f"{SECTION_TITLES.get(key, key)} has no done command ([sections.{key}] done)", 3)
         elif action and action.get("message_id") and MAIL_VIEWER:
             mid, subject = action["message_id"], action.get("subject", "")
             ui.confirm = (f"Delete the mail (move it to the trash): {subject[:70]}?", lambda: delete_mail_in_background(ui, wakes, mid, subject))

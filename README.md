@@ -206,6 +206,23 @@ Each of these is off until you configure it:
   the command also prints `"digest": ["line", ...]` (and a `"digest_title"`):
   those lines go to Claude as they are, so the command picks what it reads.
 - **`[commands] worktree`**: creates or opens a ticket's worktree (`w` key).
+- **`[sections.<name>]`**: your own section from any command that prints
+  items in the reminders format, plus an optional `"detail"` per item (shown
+  after the title) and `"error"` at the top. Enter opens an item's `url`, `i`
+  shows it, z zooms (grouped by `group`), and d runs `done` with `{id}` filled
+  in (left out: d does nothing). The most urgent come first: `priority`, then
+  `due`. `triage = true` hands the items to triage (or the command's own
+  `digest`, if it prints one). `[layout]` places it; otherwise it goes at the
+  end of Work.
+
+  ```toml
+  [sections.charges]
+  title = "Charges"
+  command = "~/bin/charges --items"
+  every = 3600                  # seconds between runs (default 300)
+  done = "~/bin/charges --ack {id}"
+  triage = true
+  ```
 - **`[notifications] capture = true`** (Linux): the dashboard runs
   `mausi-notif-capture`, which logs every desktop notification from D-Bus, for
   the Notifications and Slack sections.

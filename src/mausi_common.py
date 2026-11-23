@@ -378,6 +378,34 @@ def reminders_commands():
     return [shlex.split(os.path.expanduser(c)) for c in ([value] if isinstance(value, str) else value) if c.strip()]
 
 
+# The dashboard's own sections; a [sections.<key>] with one of these names is ignored.
+BUILTIN_SECTIONS = frozenset({"you", "today", "standup", "needs", "reminders", "sessions", "projects", "pinned", "tasks",
+                              "docker", "kube", "slack", "notifications", "mail", "notes", "prs", "boards", "jira",
+                              "jira_created", "recent"})
+
+
+def custom_sections(clashes=False):
+    """[sections.<key>]: sections from any command that prints items (see
+    README, "Your own sections"). {key: {"title", "command": argv, "every":
+    seconds, "done": argv template or [], "triage": bool}}; one without a
+    command, or (unless clashes) named like a built-in section, is left out."""
+    out = {}
+    for key, conf in (config().get("sections") or {}).items():
+        if not isinstance(conf, dict) or not str(conf.get("command") or "").strip() or (key in BUILTIN_SECTIONS and not clashes):
+            continue
+        done = str(conf.get("done") or "")
+        try:
+            every = max(10, int(conf.get("every") or 300))
+        except (TypeError, ValueError):
+            every = 300
+        out[key] = {"title": str(conf.get("title") or key.replace("_", " ").capitalize()),
+                    "command": shlex.split(os.path.expanduser(str(conf["command"]))),
+                    "every": every,
+                    "done": shlex.split(os.path.expanduser(done)) if done.strip() else [],
+                    "triage": bool(conf.get("triage"))}
+    return out
+
+
 def board_commands():
     """[board] command as argv lists: one command (a string) or several (a list)."""
     value = get("board", "command") or []

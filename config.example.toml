@@ -25,6 +25,7 @@ github_user = ""                 # your GitHub login, for the PR lists
 # docker kube slack notifications mail notes prs boards jira jira_created recent
 # Now = [{name = "you"}, {name = "today"}, {name = "reminders", max = 8}, {name = "tasks"}]
 # Work = [{name = "mail", max = 6}, {name = "boards"}, {name = "prs"}]
+# Your [sections.<name>] (README, "Optional extensions") go in by their name too.
 
 [breaks]
 gap_minutes = 5                  # a pause this long between your prompts counts as a break

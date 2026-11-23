@@ -41,6 +41,7 @@ A source missing from `sources` is not configured. Refresh intervals are in
 | `calendar` | 2 min | `{"today": <[commands] calendar output: {events, synced, running}>, "tomorrow": {events}}` |
 | `notifications` | when the log changes | `{"items": [{ts, id, app, label, url, summary, body}], "dismissed": {"before": epoch, "ids": ["<ts>\|<label>\|<summary>"]}}`, newest first, the last 3 days. `label` is the web app for Chromium ones (Slack, Mail, Jira, Meet, GitHub…). Slack messages are the items labelled `Slack` |
 | `infra` | 15 s | `{"docker": [docker ps rows] \| null, "k3d": [clusters], "kube": {ctx, pods, nodes, hosts: {"<ns>/<service>": host}} \| null}` |
+| `section:<name>` | `every` (5 min) | a `[sections.<name>]` command's output: `{"items": [{id, title, detail, group, due, priority, note, url, source}], "digests": [{title, lines}]}` |
 | `sessions` | 15 s | `[{cwd, session}]`, the running Claude Code sessions |
 
 Readers should treat unknown keys as optional: sources and fields are added
