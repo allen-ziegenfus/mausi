@@ -65,7 +65,7 @@ created by the configured worktree command if needed) with Claude, in a new tab.
 
 Keys: Tab switch view · j/k ↑/↓ move · Enter open · 1-9 / 0 jump to that tab ·
 g tab picker · m join the current/next meeting · o open the web board ·
-r refresh now · q quit.
+! layout editor (show/hide and reorder sections) · r refresh now · q quit.
 Infra is refreshed in a background thread because kubectl against a dead
 cluster can take seconds; the session list redraws every couple of seconds.
 """
@@ -2853,59 +2853,89 @@ _LIMIT_GLOBALS = {"reminders": "REMINDERS_MAX", "mail": "MAIL_MAX", "projects": 
                   "notifications": "NOTIFY_MAX", "notes": "NOTES_SNIPPETS_MAX", "jira_created": "JIRA_CREATED_MAX"}
 
 
-def read_layout(conf):
-    """[layout]: per view ("Now", "Work"), the sections in order, each
-    {name = "...", max = N} (max optional; a bare "name" works too). A view
-    that isn't set keeps its default; a section left out of a set view isn't
-    shown. Returns (views, limits, problems)."""
-    known = {n for names in DEFAULT_LAYOUT.values() for n in names}
-    views, limits, problems = {}, {}, []
-    for view in conf:
-        if view not in DEFAULT_LAYOUT:
-            problems.append(f"[layout] {view}: no such view (views: {', '.join(DEFAULT_LAYOUT)})")
+LAYOUT_FILE = os.path.join(cfg.STATE_DIR, "layout.json")  # the ! editor's layout; it wins over [layout]
+_LIMIT_DEFAULTS = {name: globals()[g] for name, g in _LIMIT_GLOBALS.items()}
+
+
+def read_layout(conf, where="[layout]"):
+    """[layout] (or the editor's file): per view ("Now", "Work"), the sections
+    in order, each {name = "...", max = N, hidden = true} (max and hidden
+    optional; a bare "name" works too). A view that isn't set keeps its
+    default; a section left out of a set view is hidden at the end of its
+    default view. Returns ({view: [{"name", "max", "hidden"}]} with every
+    section once, problems)."""
     if not isinstance(conf, dict):
-        views, limits, problems = read_layout({})
-        return views, limits, problems + ["[layout] should be a table: [layout] with Now = [...] and Work = [...]"]
+        full, problems = read_layout({})
+        return full, problems + [f"{where} should be a table: Now = [...] and Work = [...]"]
+    known = {n for names in DEFAULT_LAYOUT.values() for n in names}
+    problems = [f"{where} {view}: no such view (views: {', '.join(DEFAULT_LAYOUT)})"
+                for view in conf if view not in DEFAULT_LAYOUT]
 
     def entry(e):
-        name, cap = (e, None) if isinstance(e, str) else (e.get("name"), e.get("max")) if isinstance(e, dict) else (None, None)
-        return (name if isinstance(name, str) else None), cap
+        if isinstance(e, str):
+            return e, None, False
+        if isinstance(e, dict):
+            name = e.get("name")
+            return (name if isinstance(name, str) else None), e.get("max"), bool(e.get("hidden"))
+        return None, None, False
 
     # A section moved into a set view leaves the default of a view that isn't set.
     moved = {entry(e)[0] for v in conf.values() if isinstance(v, list) for e in v}
-    placed = {}
+    full, placed = {}, {}
     for view, default in DEFAULT_LAYOUT.items():
         entries = conf.get(view)
         if entries is None:
             entries = [n for n in default if n not in moved]
-        names = []
-        for e in entries if isinstance(entries, list) else []:
-            name, cap = entry(e)
+        elif not isinstance(entries, list):
+            problems.append(f"{where} {view}: should be a list of sections")
+            entries = []
+        full[view] = []
+        for e in entries:
+            name, cap, hidden = entry(e)
             if name not in known:
-                problems.append(f"[layout] {view}: unknown section {name if name else e!r}")
+                problems.append(f"{where} {view}: unknown section {name if name else e!r}")
                 continue
             if name in placed:
-                problems.append(f"[layout] {view}: {name} is already in {placed[name]}")
+                problems.append(f"{where} {view}: {name} is already in {placed[name]}")
                 continue
             if cap is not None and (isinstance(cap, bool) or not isinstance(cap, int) or cap < 1):
-                problems.append(f"[layout] {name}: max should be a whole number above 0")
+                problems.append(f"{where} {name}: max should be a whole number above 0")
                 cap = None
             placed[name] = view
-            names.append(name)
-            if cap:
-                limits[name] = cap
-        if not isinstance(entries, list):
-            problems.append(f"[layout] {view}: should be a list of sections")
-        views[view] = tuple(n for n in names if _SOURCE.get(n, True))
-    return views, limits, problems
+            full[view].append({"name": name, "max": cap, "hidden": hidden})
+    for view, default in DEFAULT_LAYOUT.items():  # the rest: hidden, where they'd be by default
+        full[view] += [{"name": n, "max": None, "hidden": True} for n in default if n not in placed]
+    return full, problems
 
 
-VIEW_SECTIONS, SECTION_LIMITS, LAYOUT_PROBLEMS = read_layout(cfg.config().get("layout", {}))
+def apply_layout(full):
+    """Make full (read_layout's) the layout the views draw: shown sections
+    whose source is set up, and their row limits."""
+    global VIEW_SECTIONS, SECTION_LIMITS
+    VIEW_SECTIONS = {view: tuple(e["name"] for e in entries if not e["hidden"] and _SOURCE.get(e["name"], True))
+                     for view, entries in full.items()}
+    SECTION_LIMITS = {e["name"]: e["max"] for entries in full.values() for e in entries if e["max"]}
+    for name, g in _LIMIT_GLOBALS.items():
+        globals()[g] = SECTION_LIMITS.get(name, _LIMIT_DEFAULTS[name])
+
+
+def load_layout():
+    """The editor's saved layout if there is one, else [layout] from the config."""
+    try:
+        with open(LAYOUT_FILE) as f:
+            return read_layout(json.load(f), "layout.json")
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError) as e:
+        full, problems = read_layout(cfg.config().get("layout", {}))
+        return full, problems + [f"can't read {LAYOUT_FILE.replace(HOME, '~', 1)}: {e}"]
+    return read_layout(cfg.config().get("layout", {}))
+
+
+LAYOUT, LAYOUT_PROBLEMS = load_layout()
+apply_layout(LAYOUT)
 LAYOUT_PROBLEMS += [f"[sections.{k}]: {k} is a built-in section; pick another name" for k in _CLASHES]
 LAYOUT_PROBLEMS += list(dict.fromkeys(cfg.SECTION_PROBLEMS))  # the collector may have read [sections] too
-for _name, _cap in SECTION_LIMITS.items():
-    if _name in _LIMIT_GLOBALS:
-        globals()[_LIMIT_GLOBALS[_name]] = _cap
 SECTION_TITLES = {"you": "You", "today": "Today", "standup": "Standup", "needs": "Needs you", "reminders": "Reminders", "projects": "Projects", "sessions": "Sessions", "docker": "Docker", "kube": "Kubernetes",
                   "notifications": "Notifications", "slack": "Slack", "mail": "Mail", "notes": "Notes", "prs": "PRs", "boards": "Boards", "jira": "Jira: assigned to me", "jira_created": "Jira: created by me", "recent": "Recently closed", "tasks": "Tasks",
                   "pinned": "Now (pinned tasks)"}
@@ -3056,6 +3086,7 @@ class Ui:
         self.flash = None  # (message, until) shown in the key line
         self.prompt = None  # {"label", "text", "done": fn(text)} — a one-line input
         self.confirm = None  # (question, fn) — y runs fn, anything else cancels
+        self.editor = None  # ! : {"full", "orig", "col", "row": [n, n]} while the layout editor is open
 
     def say(self, message, secs=4):
         self.flash = (message, time.time() + secs)
@@ -3458,7 +3489,10 @@ class Ui:
             body = self.column(self.view, width, body_height, True)
 
         overlay = ""
-        if self.mailbox:
+        if self.editor:
+            row, col, box = editor_box(self.editor, width, height)
+            overlay = "".join(f"\033[{row + i + 1};{col + 1}H{line}" for i, line in enumerate(box))
+        elif self.mailbox:
             overlay = self.mailbox_lines(width, height)
         elif self.popup:
             row, col, box = self.popup_box(width, height)
@@ -3470,6 +3504,115 @@ class Ui:
         # (ESC[2J also frees the open mail's image: the overlay sends it again)
         sys.stdout.write("\033[H\033[2J" + "\n".join(header + body) + preview + overlay)
         sys.stdout.flush()
+
+
+# --- the layout editor (!) ---------------------------------------------------
+EDITOR_KEYS = "j/k move · Tab other column · space show/hide · J/K reorder · m to the other view · +/- rows · w save · r reset · Esc cancel"
+
+
+def editor_open(ui):
+    copy = json.loads(json.dumps(LAYOUT))
+    ui.editor = {"full": copy, "orig": json.loads(json.dumps(LAYOUT)), "col": 0, "row": [0, 0]}
+
+
+def editor_key(ui, key):
+    """A key in the layout editor: every change shows on the dashboard at once;
+    w keeps it (in LAYOUT_FILE), Esc puts it back."""
+    global LAYOUT
+    ed = ui.editor
+    views = list(DEFAULT_LAYOUT)
+    view = views[ed["col"]]
+    entries = ed["full"][view]
+    row = ed["row"][ed["col"]] = max(0, min(ed["row"][ed["col"]], len(entries) - 1))
+    cur = entries[row] if entries else None
+    if key in ("j", "down"):
+        ed["row"][ed["col"]] = min(row + 1, len(entries) - 1)
+    elif key in ("k", "up"):
+        ed["row"][ed["col"]] = max(row - 1, 0)
+    elif key in ("\t", "backtab", "h", "l", "left", "right"):
+        ed["col"] = 1 - ed["col"]
+    elif key == " " and cur:
+        cur["hidden"] = not cur["hidden"]
+    elif key in ("J", "K") and cur:
+        to = row + (1 if key == "J" else -1)
+        if 0 <= to < len(entries):
+            entries[row], entries[to] = entries[to], entries[row]
+            ed["row"][ed["col"]] = to
+    elif key == "m" and cur:
+        other = views[1 - ed["col"]]
+        entries.pop(row)
+        ed["full"][other].insert(min(ed["row"][1 - ed["col"]], len(ed["full"][other])), cur)
+        ed["col"] = 1 - ed["col"]
+    elif key in ("+", "=") and cur:
+        cur["max"] = (cur["max"] or _LIMIT_DEFAULTS.get(cur["name"], 5) - 1) + 1
+    elif key == "-" and cur:
+        cur["max"] = (cur["max"] or _LIMIT_DEFAULTS.get(cur["name"], 1)) - 1 or None
+    elif key in ("w", "\n", "\r"):
+        try:
+            os.makedirs(os.path.dirname(LAYOUT_FILE), exist_ok=True)
+            with open(LAYOUT_FILE, "w") as f:
+                json.dump({v: [{k: e[k] for k in ("name", "max", "hidden") if e[k]} for e in es]
+                           for v, es in ed["full"].items()}, f, indent=1)
+        except OSError as e:
+            ui.say(f"couldn't save the layout: {e}", 5)
+            return
+        LAYOUT, ui.editor = ed["full"], None
+        ui.say(f"layout saved ({LAYOUT_FILE.replace(HOME, '~', 1)}; r in ! goes back to the config's)", 4)
+        return
+    elif key == "r":
+        def reset():
+            global LAYOUT
+            try:
+                os.unlink(LAYOUT_FILE)
+            except FileNotFoundError:
+                pass
+            LAYOUT = read_layout(cfg.config().get("layout", {}))[0]
+            apply_layout(LAYOUT)
+            ui.editor = None
+            return "layout: back to [layout] in the config"
+        ui.confirm = ("Forget the edited layout and use the config's [layout]?", reset)
+        return
+    elif key in ("\033", "q"):
+        apply_layout(ed["orig"])
+        ui.editor = None
+        ui.say("layout unchanged", 2)
+        return
+    apply_layout(ed["full"])
+
+
+def editor_box(ed, width, height):
+    """The layout editor as (row, col, lines) to draw over the dashboard."""
+    box_width = max(40, min(width - 4, 84))
+    inner = box_width - 4
+    col_width = (inner - 3) // 2
+    columns = []
+    for c, (view, entries) in enumerate(ed["full"].items()):
+        out = [f"{BOLD}{view}{RESET}"]
+        for r, e in enumerate(entries):
+            name = e["name"]
+            title = SECTION_TITLES.get(name, name)
+            mark = f"{DIM}·{RESET}" if e["hidden"] else f"{GREEN}✓{RESET}"
+            cap = f"{DIM}max {e['max']}{RESET}" if e["max"] else ""
+            note = f"{DIM}not set up{RESET}" if not _SOURCE.get(name, True) else ""
+            text = f"{mark} {DIM if e['hidden'] or note else ''}{fit(title, col_width - 14)}{RESET} {cap or note}"
+            if c == ed["col"] and r == ed["row"][c]:
+                text = f"\033[7m{fit(ANSI.sub('', text), col_width)}\033[0m"
+            out.append(text)
+        columns.append(out)
+    rows = max(len(x) for x in columns)
+    room = max(3, height - 8)
+    sel = ed["row"][ed["col"]] + 1
+    top_row = max(0, min(sel - room // 2, rows - room))
+    body = []
+    for i in range(top_row, min(rows, top_row + room)):
+        l, r = (col[i] if i < len(col) else "" for col in columns)
+        body.append(f"{fit(l, col_width)} {DIM}│{RESET} {fit(r, col_width)}")
+    keys = textwrap.wrap(EDITOR_KEYS, inner)
+    title = "Layout"
+    top = f"{CYAN}╭─ {BOLD}{title}{RESET}{CYAN} " + "─" * max(0, box_width - 5 - len(title)) + f"╮{RESET}"
+    lines = [top] + [f"{CYAN}│{RESET} {fit(x, inner)} {CYAN}│{RESET}" for x in body + [""] + [f"{DIM}{k}{RESET}" for k in keys]]
+    lines.append(f"{CYAN}╰" + "─" * (box_width - 2) + f"╯{RESET}")
+    return max(2, (height - len(lines)) // 3), max(0, (width - box_width) // 2), lines
 
 
 _launched = {}  # folder -> when Enter on Projects started Claude there
@@ -4258,6 +4401,9 @@ def _process_key(ui, key, wakes):
         if live and ui.prompt and ui.prompt["text"] != text_before:
             ui.search_edited()
         return False
+    if ui.editor:
+        editor_key(ui, key)
+        return False
     if ui.mailbox:
         mb = ui.mailbox
         page = max(1, shutil.get_terminal_size().lines - 10)
@@ -4545,6 +4691,8 @@ def handle(ui, key, wakes):
             edit_file(*action["edit"])
         else:
             ui.say("e works on a task, snippet or quick note", 2)
+    elif key == "!":
+        editor_open(ui)
     elif key == "z":
         ui.toggle_zoom()
     elif key == "s":

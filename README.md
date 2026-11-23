@@ -109,6 +109,7 @@ In the dashboard, `?` lists the keys. The main ones:
 | Tab, ←/→ | switch columns |
 | j/k, ↑/↓, Enter | move, open (jump to a session's tab, open a link) |
 | z | zoom a section to full screen; `/` filters it |
+| ! | layout editor: show/hide, reorder and move sections between the views, row limits; changes show at once, w saves |
 | Space | show the full text |
 | v | task view |
 | c | new Claude session in a new tab, primed with the row (task, PR, ticket) |

@@ -23,6 +23,9 @@ github_user = ""                 # your GitHub login, for the PR lists
 # leaves that view's default. Sections whose source isn't set up stay hidden.
 # Sections: you today standup needs reminders sessions projects pinned tasks
 # docker kube slack notifications mail notes prs boards jira jira_created recent
+# {name = "...", hidden = true} keeps a section's place but doesn't show it.
+# ! in the dashboard edits the layout on screen; what it saves (in
+# ~/.local/state/mausi/layout.json) is used instead of this until you reset it there.
 # Now = [{name = "you"}, {name = "today"}, {name = "reminders", max = 8}, {name = "tasks"}]
 # Work = [{name = "mail", max = 6}, {name = "boards"}, {name = "prs"}]
 # Your [sections.<name>] (README, "Optional extensions") go in by their name too.

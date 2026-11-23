@@ -55,7 +55,8 @@ Two views, switched with `v`, each with its own cursor:
   week, energy log), Today/Tomorrow (calendar), Sessions, Now (pinned tasks),
   Tasks, Docker, Kubernetes. Right column Slack, Notifications, Mail, Notes,
   PRs, Jira. The default order is `DEFAULT_LAYOUT` in `mausi-dash`;
-  `[layout]` in the config changes it (`read_layout`).
+  `[layout]` in the config changes it (`read_layout`), and
+  the `!` editor's `layout.json` in the state dir wins over that.
 - **Task view** (`mausi_taskview.py`): the task list on the left (Unsorted,
   Now, Active, other tasks, Personal, a dimmed Done group), the selected task's
   notes, sessions, tickets, PRs, mail and Slack on the right. Its docstring has
