@@ -384,6 +384,9 @@ BUILTIN_SECTIONS = frozenset({"you", "today", "standup", "needs", "reminders", "
                               "jira_created", "recent"})
 
 
+SECTION_PROBLEMS = []  # [sections] entries custom_sections() had to leave out
+
+
 def custom_sections(clashes=False):
     """[sections.<key>]: sections from any command that prints items (see
     README, "Your own sections"). {key: {"title", "command": argv, "every":
@@ -395,13 +398,19 @@ def custom_sections(clashes=False):
             continue
         done = str(conf.get("done") or "")
         try:
+            command = shlex.split(os.path.expanduser(str(conf["command"])))
+            done = shlex.split(os.path.expanduser(done)) if done.strip() else []
+        except ValueError as e:  # an unbalanced quote: leave the section out, say so
+            SECTION_PROBLEMS.append(f"[sections.{key}]: can't read the command: {e}")
+            continue
+        try:
             every = max(10, int(conf.get("every") or 300))
         except (TypeError, ValueError):
             every = 300
         out[key] = {"title": str(conf.get("title") or key.replace("_", " ").capitalize()),
-                    "command": shlex.split(os.path.expanduser(str(conf["command"]))),
+                    "command": command,
                     "every": every,
-                    "done": shlex.split(os.path.expanduser(done)) if done.strip() else [],
+                    "done": done,
                     "triage": bool(conf.get("triage"))}
     return out
 

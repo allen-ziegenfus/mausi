@@ -2863,8 +2863,13 @@ def read_layout(conf):
     for view in conf:
         if view not in DEFAULT_LAYOUT:
             problems.append(f"[layout] {view}: no such view (views: {', '.join(DEFAULT_LAYOUT)})")
+    if not isinstance(conf, dict):
+        views, limits, problems = read_layout({})
+        return views, limits, problems + ["[layout] should be a table: [layout] with Now = [...] and Work = [...]"]
+
     def entry(e):
-        return (e, None) if isinstance(e, str) else (e.get("name"), e.get("max")) if isinstance(e, dict) else (None, None)
+        name, cap = (e, None) if isinstance(e, str) else (e.get("name"), e.get("max")) if isinstance(e, dict) else (None, None)
+        return (name if isinstance(name, str) else None), cap
 
     # A section moved into a set view leaves the default of a view that isn't set.
     moved = {entry(e)[0] for v in conf.values() if isinstance(v, list) for e in v}
@@ -2877,7 +2882,7 @@ def read_layout(conf):
         for e in entries if isinstance(entries, list) else []:
             name, cap = entry(e)
             if name not in known:
-                problems.append(f"[layout] {view}: unknown section {name!r}")
+                problems.append(f"[layout] {view}: unknown section {name if name else e!r}")
                 continue
             if name in placed:
                 problems.append(f"[layout] {view}: {name} is already in {placed[name]}")
@@ -2895,8 +2900,9 @@ def read_layout(conf):
     return views, limits, problems
 
 
-VIEW_SECTIONS, SECTION_LIMITS, LAYOUT_PROBLEMS = read_layout(cfg.config().get("layout") or {})
+VIEW_SECTIONS, SECTION_LIMITS, LAYOUT_PROBLEMS = read_layout(cfg.config().get("layout", {}))
 LAYOUT_PROBLEMS += [f"[sections.{k}]: {k} is a built-in section; pick another name" for k in _CLASHES]
+LAYOUT_PROBLEMS += list(dict.fromkeys(cfg.SECTION_PROBLEMS))  # the collector may have read [sections] too
 for _name, _cap in SECTION_LIMITS.items():
     if _name in _LIMIT_GLOBALS:
         globals()[_LIMIT_GLOBALS[_name]] = _cap
