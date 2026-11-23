@@ -15,7 +15,16 @@ list_sections = ["Follow-ups"]   # overview sections listed task by task; the ot
 hide_tasks = []                  # tasks whose title contains one of these stay off the dashboard
 late_hour = 20                   # active time after this hour gets a "wrap up?"
 github_user = ""                 # your GitHub login, for the PR lists
-section_order = {}               # per view, sections listed first: {Work = ["mail", "boards"]}
+
+[layout]
+# Which sections each view shows, in order, each with an optional row limit
+# (zoom with z still shows all). A view left out keeps its default; a section
+# left out of a view you set isn't shown, and one you move to the other view
+# leaves that view's default. Sections whose source isn't set up stay hidden.
+# Sections: you today standup needs reminders sessions projects pinned tasks
+# docker kube slack notifications mail notes prs boards jira jira_created recent
+# Now = [{name = "you"}, {name = "today"}, {name = "reminders", max = 8}, {name = "tasks"}]
+# Work = [{name = "mail", max = 6}, {name = "boards"}, {name = "prs"}]
 
 [breaks]
 gap_minutes = 5                  # a pause this long between your prompts counts as a break

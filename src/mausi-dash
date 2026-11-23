@@ -2772,11 +2772,11 @@ def _section_lines(name, rows, detail=False, width=None, history=False):
     return []
 
 
-VIEW_SECTIONS = {"Now": ("you", "today", "standup", "needs", "reminders", "sessions", "projects", "pinned", "tasks", "docker", "kube"),
-                 "Work": ("slack", "notifications", "mail", "notes", "prs", "boards", "jira", "jira_created", "recent")}
+DEFAULT_LAYOUT = {"Now": ("you", "today", "standup", "needs", "reminders", "sessions", "projects", "pinned", "tasks", "docker", "kube"),
+                  "Work": ("slack", "notifications", "mail", "notes", "prs", "boards", "jira", "jira_created", "recent")}
 # Sections whose source isn't set up are left out: the board (PRs, Jira), the
 # calendar and mail commands, and the notification log (Linux capture).
-_SOURCE = {"today": bool(cfg.get("commands", "calendar") or cfg.get("commands", "weather")), "mail": bool(cfg.get("commands", "mail")),
+_SOURCE = {"today": bool(cfg.get("commands", "calendar")), "mail": bool(cfg.get("commands", "mail")),
            "reminders": bool(REMINDERS_CMD), "projects": bool(cfg.config().get("projects")),
            "prs": cfg.BOARD, "boards": cfg.BOARD, "jira": cfg.BOARD, "jira_created": cfg.BOARD, "recent": cfg.BOARD,
            "needs": bool(cfg.get("triage", "enabled")),
@@ -2784,10 +2784,59 @@ _SOURCE = {"today": bool(cfg.get("commands", "calendar") or cfg.get("commands", 
            "slack": os.path.exists(NOTIFICATIONS) or bool(cfg.get("notifications", "capture")),
            "notifications": os.path.exists(NOTIFICATIONS) or bool(cfg.get("notifications", "capture")),
            "docker": bool(shutil.which("docker")), "kube": bool(shutil.which("kubectl") or shutil.which("k3d"))}
-_ORDER = cfg.get("dash", "section_order") or {}  # e.g. {Work = ["mail", "boards"]}: these first, the rest after
-VIEW_SECTIONS = {view: tuple(n for n in [*(k for k in _ORDER.get(view, []) if k in names),
-                                         *(k for k in names if k not in _ORDER.get(view, []))]
-                             if _SOURCE.get(n, True)) for view, names in VIEW_SECTIONS.items()}
+# The sections that already cap their rows: max sets that cap (for projects,
+# per group; for notes, the snippets). Any other section with a max is cut
+# after that many entries, with a "+N more" line that zooms.
+_LIMIT_GLOBALS = {"reminders": "REMINDERS_MAX", "mail": "MAIL_MAX", "projects": "PROJECTS_MAX", "slack": "SLACK_MAX",
+                  "notifications": "NOTIFY_MAX", "notes": "NOTES_SNIPPETS_MAX", "jira_created": "JIRA_CREATED_MAX"}
+
+
+def read_layout(conf):
+    """[layout]: per view ("Now", "Work"), the sections in order, each
+    {name = "...", max = N} (max optional; a bare "name" works too). A view
+    that isn't set keeps its default; a section left out of a set view isn't
+    shown. Returns (views, limits, problems)."""
+    known = {n for names in DEFAULT_LAYOUT.values() for n in names}
+    views, limits, problems = {}, {}, []
+    for view in conf:
+        if view not in DEFAULT_LAYOUT:
+            problems.append(f"[layout] {view}: no such view (views: {', '.join(DEFAULT_LAYOUT)})")
+    def entry(e):
+        return (e, None) if isinstance(e, str) else (e.get("name"), e.get("max")) if isinstance(e, dict) else (None, None)
+
+    # A section moved into a set view leaves the default of a view that isn't set.
+    moved = {entry(e)[0] for v in conf.values() if isinstance(v, list) for e in v}
+    placed = {}
+    for view, default in DEFAULT_LAYOUT.items():
+        entries = conf.get(view)
+        if entries is None:
+            entries = [n for n in default if n not in moved]
+        names = []
+        for e in entries if isinstance(entries, list) else []:
+            name, cap = entry(e)
+            if name not in known:
+                problems.append(f"[layout] {view}: unknown section {name!r}")
+                continue
+            if name in placed:
+                problems.append(f"[layout] {view}: {name} is already in {placed[name]}")
+                continue
+            if cap is not None and (isinstance(cap, bool) or not isinstance(cap, int) or cap < 1):
+                problems.append(f"[layout] {name}: max should be a whole number above 0")
+                cap = None
+            placed[name] = view
+            names.append(name)
+            if cap:
+                limits[name] = cap
+        if not isinstance(entries, list):
+            problems.append(f"[layout] {view}: should be a list of sections")
+        views[view] = tuple(n for n in names if _SOURCE.get(n, True))
+    return views, limits, problems
+
+
+VIEW_SECTIONS, SECTION_LIMITS, LAYOUT_PROBLEMS = read_layout(cfg.config().get("layout") or {})
+for _name, _cap in SECTION_LIMITS.items():
+    if _name in _LIMIT_GLOBALS:
+        globals()[_LIMIT_GLOBALS[_name]] = _cap
 SECTION_TITLES = {"you": "You", "today": "Today", "standup": "Standup", "needs": "Needs you", "reminders": "Reminders", "projects": "Projects", "sessions": "Sessions", "docker": "Docker", "kube": "Kubernetes",
                   "notifications": "Notifications", "slack": "Slack", "mail": "Mail", "notes": "Notes", "prs": "PRs", "boards": "Boards", "jira": "Jira: assigned to me", "jira_created": "Jira: created by me", "recent": "Recently closed", "tasks": "Tasks",
                   "pinned": "Now (pinned tasks)"}
@@ -2883,10 +2932,22 @@ def task_view_lines(fn, *args):
         return [(f"{RED}task view error: {type(e).__name__}: {e}{RESET}", None)]
 
 
+def cap_lines(lines, cap):
+    """The heading and the first cap entries (an actionable line and the
+    detail lines under it), then "+N more · z for all"."""
+    starts = [i for i, (_, action) in enumerate(lines) if i and action]
+    if len(starts) <= cap:
+        return lines
+    return lines[:starts[cap]] + [(f"  {DIM}+{len(starts) - cap} more · z for all{RESET}", {"zoom": True})]
+
+
 def view_lines(view, rows):
     lines = []
     for name in VIEW_SECTIONS[view]:
-        part = section(section_lines(name, rows), name)
+        part = section_lines(name, rows)
+        if name in SECTION_LIMITS and name not in _LIMIT_GLOBALS:
+            part = cap_lines(part, SECTION_LIMITS[name])
+        part = section(part, name)
         if part:
             if lines:
                 lines.append(("", None))
@@ -4019,6 +4080,8 @@ def main():
     tty.setcbreak(fd)
     sys.stdout.write("\033[?25l\033[?1000h\033[?1006h")  # hide cursor; report mouse buttons (wheel) as SGR
     ui = Ui(view)
+    if LAYOUT_PROBLEMS:
+        ui.say(LAYOUT_PROBLEMS[0] + (f" (+{len(LAYOUT_PROBLEMS) - 1} more: mausi-dash --check)" if len(LAYOUT_PROBLEMS) > 1 else ""), 15)
     rows = []
     last_poll = 0
     code = {"stamp": code_stamp(), "pending": None}
@@ -4512,5 +4575,7 @@ def handle(ui, key, wakes):
 if __name__ == "__main__":
     if sys.argv[1:] == ["--check"]:  # the restart's trial run: everything loaded, nothing started
         store()
+        for problem in LAYOUT_PROBLEMS:
+            print(problem, file=sys.stderr)
         sys.exit(0)
     main()
