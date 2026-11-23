@@ -1923,55 +1923,8 @@ def reminder_lines(detail=False, width=None):
     first, then by list). d marks one done, R adds one."""
     with lock:
         data = reminders
-    head = f"{BOLD}Reminders{RESET}"
-    if data is None:
-        return [(head, None)] + LOADING
-    every = data.get("items") or []
-    if data["error"] and not every:
-        return [(f"{head} {RED}{data['error']}{RESET}", None)]
-    today, now = time.strftime("%Y-%m-%d"), time.strftime("%Y-%m-%dT%H:%M")
-    due = [r for r in every if r.get("due") and r["due"][:10] <= today]
-    lines = [(f"{head} {DIM}({len(due)} due of {len(every)} open · "
-              + ("d marks done · R new" if detail else "z for all") + f"){RESET}"
-              + (f" {RED}{data['error'][:60]}{RESET}" if data["error"] else ""), None)]
-    shown = sorted(every, key=lambda r: (not r.get("due"), r.get("due") or "", r.get("group", ""))) if detail else due
-    more = 0
-    if not detail and len(shown) > REMINDERS_MAX:  # the oldest due first; z shows the rest
-        more, shown = len(shown) - REMINDERS_MAX, shown[:REMINDERS_MAX]
-    group = None
-    for r in shown:
-        if detail and not r.get("due") and r.get("group") != group:
-            group = r.get("group")
-            lines.append((f"  {CYAN}{group}{RESET}", None))
-        when, d = "", r.get("due") or ""
-        if d:
-            if d[:10] < today:
-                when = f"{RED}{d[5:10]:>5}{RESET}"
-            elif len(d) > 10 and d < now:  # timed, and the time has passed
-                when = f"{RED}{d[11:16]:>5}{RESET}"
-            elif d[:10] == today:
-                when = f"{YELLOW}{(d[11:16] or 'today'):>5}{RESET}"
-            else:
-                when = f"{DIM}{d[5:10]:>5}{RESET}"
-        else:
-            when = " " * 5
-        mark = {"high": f"{RED}!! {RESET}", "medium": f"{YELLOW}!  {RESET}"}.get(r.get("priority"), "   ")
-        where = f"  {DIM}{r['group']}{RESET}" if r.get("group") and (r.get("due") or not detail) else ""
-        note = r.get("note") or ""
-        action = {"reminder": r["id"], "reminder_title": r["title"],
-                  "detail": (" · ".join(x for x in (r.get("group"), d.replace("T", " ")) if x),
-                             r["title"] + (f"\n\n{note}" if note else "") + (f"\n\n{r['url']}" if r.get("url") else "")),
-                  "task_seed": {"title": r["title"], "source": "reminders",
-                                "context": [f"From reminders ({r.get('group')}{', due ' + d if d else ''}): {r['title']}"
-                                            + (f" — {note[:400]}" if note else "")]}}
-        if r.get("url"):
-            action["open"] = r["url"]
-        lines.append((f"  {when} {mark}{r['title']}{where}", action))
-    if more:
-        lines.append((f"  {DIM}+{more} more due · z for all{RESET}", {"zoom": True}))
-    if not shown:
-        lines.append((f"  {DIM}nothing due{RESET}", None))
-    return lines
+    return item_lines("reminders", "Reminders", data, detail, sort="due", due_only=True, cap=REMINDERS_MAX,
+                      keys="d marks done · R new")
 
 
 def add_reminder(text):
@@ -2135,57 +2088,83 @@ def complete_reminder(rid, title):
 
 
 def custom_lines(key, detail=False, width=None):
-    """A [sections.<key>] section: every item, the most urgent first (priority,
-    then due date); zoomed, grouped. Enter opens an item's url, d runs the
-    section's done command (if it has one) and i shows the details."""
+    """A [sections.<key>] section: every item, the most urgent first."""
     conf = CUSTOM[key]
     with lock:
         data = custom_data.get(key)
-    head = f"{BOLD}{conf['title']}{RESET}"
+    return item_lines(key, conf["title"], data, detail, keys="d marks done" if conf["done"] else "")
+
+
+def item_lines(key, title, data, detail=False, sort="urgent", due_only=False, cap=None, keys=""):
+    """A section of items in the reminders format ({"items": [{id, title,
+    detail, group, due, priority, note, url}], "error"}): Reminders and every
+    [sections] section. sort "urgent": priority, then due date, zoomed grouped
+    by group; "due": by due date, the undated ones grouped. due_only: just the
+    overdue and due-today ones until zoomed. cap: at most that many rows until
+    zoomed. Enter opens an item's url, i shows it, d marks it done."""
+    head = f"{BOLD}{title}{RESET}"
     if data is None:
         return [(head, None)] + LOADING
-    items = data.get("items") or []
-    if data.get("error") and not items:
+    every = data.get("items") or []
+    if data.get("error") and not every:
         return [(f"{head} {RED}{data['error'][:80]}{RESET}", None)]
-    rank = {"high": 0, "medium": 1}
-    items = sorted(items, key=lambda r: ((r.get("group") or "") if detail else "", rank.get(r.get("priority"), 2),
-                                        not r.get("due"), r.get("due") or ""))
-    keys = " · ".join(x for x in ("d marks done" if conf["done"] else "", "" if detail else "z for all") if x)
-    lines = [(f"{head} {DIM}({len(items)}{' · ' + keys if keys else ''}){RESET}"
-              + (f" {RED}{data['error'][:60]}{RESET}" if data.get("error") else ""), None)]
     today, now = time.strftime("%Y-%m-%d"), time.strftime("%Y-%m-%dT%H:%M")
-    dated = any(r.get("due") for r in items)
+    rank = {"high": 0, "medium": 1}
+    if sort == "due":
+        order = lambda r: (not r.get("due"), r.get("due") or "", r.get("group") or "")  # noqa: E731
+    else:
+        order = lambda r: ((r.get("group") or "") if detail else "", rank.get(r.get("priority"), 2),  # noqa: E731
+                           not r.get("due"), r.get("due") or "")
+    shown = sorted(every, key=order)
+    due = [r for r in every if r.get("due") and r["due"][:10] <= today]
+    if due_only and not detail:
+        shown = [r for r in shown if r in due]
+    count = f"{len(due)} due of {len(every)} open" if due_only else str(len(every))
+    hint = keys if detail else "z for all"
+    lines = [(f"{head} {DIM}({count}{' · ' + hint if hint else ''}){RESET}"
+              + (f" {RED}{data['error'][:60]}{RESET}" if data.get("error") else ""), None)]
+    more = 0
+    if cap and not detail and len(shown) > cap:
+        more, shown = len(shown) - cap, shown[:cap]
+    dated = any(r.get("due") for r in shown)
     group = None
-    for r in items:
-        if detail and r.get("group") and r["group"] != group:
+    for r in shown:
+        d = r.get("due") or ""
+        grouped = detail and r.get("group") and (sort != "due" or not d)  # under a group heading
+        if grouped and r["group"] != group:
             group = r["group"]
             lines.append((f"  {CYAN}{group}{RESET}", None))
-        d = r.get("due") or ""
         if not dated:
             when = ""
         elif not d:
             when = " " * 6
-        elif d[:10] < today or (len(d) > 10 and d < now):
-            when = f"{RED}{(d[11:16] if d[:10] == today else d[5:10]):>5}{RESET} "
+        elif d[:10] < today:
+            when = f"{RED}{d[5:10]:>5}{RESET} "
+        elif len(d) > 10 and d < now:  # timed, and the time has passed
+            when = f"{RED}{d[11:16]:>5}{RESET} "
         elif d[:10] == today:
             when = f"{YELLOW}{(d[11:16] or 'today'):>5}{RESET} "
         else:
             when = f"{DIM}{d[5:10]:>5}{RESET} "
         mark = {"high": f"{RED}!! {RESET}", "medium": f"{YELLOW}!  {RESET}"}.get(r.get("priority"), "   ")
         extra = f"  {DIM}{r['detail']}{RESET}" if r.get("detail") else ""
-        where = f"  {DIM}{r['group']}{RESET}" if r.get("group") and not detail else ""
+        where = f"  {DIM}{r['group']}{RESET}" if r.get("group") and not grouped else ""
         note = r.get("note") or ""
-        action = {"custom": (key, r["id"]), "custom_title": r["title"],
-                  "detail": (" · ".join(x for x in (conf["title"], r.get("group"), d.replace("T", " ")) if x),
+        whence = ", ".join(x for x in (r.get("group"), d and f"due {d}") if x)
+        action = {"item": (key, r["id"]), "item_title": r["title"],
+                  "detail": (" · ".join(x for x in (r.get("group"), d.replace("T", " ")) if x),
                              r["title"] + "".join(f"\n\n{x}" for x in (r.get("detail"), note, r.get("url")) if x)),
                   "task_seed": {"title": r["title"], "source": key,
-                                "context": [f"From {conf['title']}: {r['title']}"
+                                "context": [f"From {title.lower() if key == 'reminders' else title}"
+                                            + (f" ({whence})" if whence else "") + f": {r['title']}"
                                             + "".join(f" — {x[:400]}" for x in (r.get("detail"), note) if x)]}}
         if r.get("url"):
             action["open"] = r["url"]
         lines.append((f"  {when}{mark}{r['title']}{extra}{where}", action))
-    if not items:
-        lines.append((f"  {DIM}nothing here{RESET}", None))
+    if more:
+        lines.append((f"  {DIM}+{more} more{' due' if due_only else ''} · z for all{RESET}", {"zoom": True}))
+    if not shown:
+        lines.append((f"  {DIM}{'nothing due' if due_only else 'nothing here'}{RESET}", None))
     return lines
 
 
@@ -4586,11 +4565,11 @@ def handle(ui, key, wakes):
         elif action and action.get("task"):
             title, ref = action["task"], task_ref(action)
             ui.confirm = (f"Mark done and move to Done: {title[:80]}?", lambda: mark_task_done(ref))
-        elif action and action.get("reminder"):
-            rid, title = action["reminder"], action["reminder_title"]
+        elif action and action.get("item") and action["item"][0] == "reminders":
+            rid, title = action["item"][1], action["item_title"]
             ui.confirm = (f"Mark the reminder done: {title[:80]}?", lambda: complete_reminder(rid, title))
-        elif action and action.get("custom"):
-            (key, rid), title = action["custom"], action["custom_title"]
+        elif action and action.get("item"):
+            (key, rid), title = action["item"], action["item_title"]
             if CUSTOM.get(key, {}).get("done"):
                 ui.confirm = (f"Mark done: {title[:80]}?", lambda: complete_custom(key, rid, title))
             else:
