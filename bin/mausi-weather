@@ -11,8 +11,9 @@ or more: default 10 °F / 6 °C), wet after a dry day (--rain: default 0.1 in /
 2.5 mm), or brings snow (--snow: default 0.5 in / 10 mm) or freezing rain.
 
 Prints {"alerts": [{"day", "kind", "text"}], "days": [{"date", "high", "low",
-"feels_high", "rain", "snow", "code"}], "units"}: alerts for today and
-tomorrow, nothing when the weather stays about the same.
+"feels_high", "rain", "snow", "code", "sky"}], "units"}: alerts for today and
+tomorrow, nothing when the weather stays about the same; "sky" is the weather
+code in a few words ("partly cloudy", "light rain").
 """
 import argparse
 import datetime
@@ -24,6 +25,13 @@ import urllib.request
 API = "https://api.open-meteo.com/v1/forecast"
 FREEZING = {56, 57, 66, 67}
 STORM = {95, 96, 99}
+# WMO weather codes, as Open-Meteo documents them
+SKY = {0: "clear", 1: "mostly clear", 2: "partly cloudy", 3: "overcast", 45: "fog", 48: "freezing fog",
+       51: "light drizzle", 53: "drizzle", 55: "heavy drizzle", 56: "freezing drizzle", 57: "freezing drizzle",
+       61: "light rain", 63: "rain", 65: "heavy rain", 66: "freezing rain", 67: "freezing rain",
+       71: "light snow", 73: "snow", 75: "heavy snow", 77: "snow grains",
+       80: "light showers", 81: "showers", 82: "heavy showers", 85: "snow showers", 86: "heavy snow showers",
+       95: "thunderstorms", 96: "thunderstorms with hail", 99: "thunderstorms with hail"}
 
 
 def fetch(lat, lon, us):
@@ -39,7 +47,7 @@ def fetch(lat, lon, us):
     return [{"date": d["time"][i], "high": d["temperature_2m_max"][i], "low": d["temperature_2m_min"][i],
              "feels_high": d["apparent_temperature_max"][i],
              "rain": (d["rain_sum"][i] or 0) + (d["showers_sum"][i] or 0), "snow": snow[i],
-             "code": d["weather_code"][i]} for i in range(len(d["time"]))]
+             "code": d["weather_code"][i], "sky": SKY.get(d["weather_code"][i], "")} for i in range(len(d["time"]))]
 
 
 def compare(prev, day, label, a, us):

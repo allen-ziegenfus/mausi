@@ -2267,12 +2267,23 @@ WEATHER_MARK = {"colder": (CYAN, "↓"), "warmer": (YELLOW, "↑"), "rain": (CYA
                 "snow": (BOLD, "❄"), "ice": (RED, "⚠")}
 
 
+def weather_summary(days, units):
+    """Today's high/low and sky for the Today header, e.g. " 41/28°F partly cloudy"."""
+    today = time.strftime("%Y-%m-%d")
+    d = next((d for d in days if isinstance(d, dict) and d.get("date") == today), None)
+    if not d or d.get("high") is None or d.get("low") is None:
+        return ""
+    sky = f" {d['sky']}" if d.get("sky") else ""
+    return f" {d['high']:.0f}/{d['low']:.0f}°{'C' if units == 'metric' else 'F'}{sky}"
+
+
 def meeting_lines(detail=False):
     with lock:
         data, later, alerts = meetings, meetings_tomorrow, weather.get("alerts") or []
+        days, units = weather.get("days") or [], weather.get("units")
     now = time.time()
     synced = data.get("synced")
-    head = f"{BOLD}Today{RESET}"
+    head = f"{BOLD}Today{RESET}" + weather_summary(days, units)
     weather_lines = []
     for a in alerts:
         if isinstance(a, dict):
