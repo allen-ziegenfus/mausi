@@ -173,7 +173,8 @@ def cmd_restore(args):
         titles.add(title)
         q = shlex.quote(sid)
         # Keep the tab (with a shell) if the resume fails, so the failure shows.
-        cmd = (f"claude --resume {q}; rc=$?; if [ $rc -ne 0 ]; then "
+        # Remote Control on, named for the tab, so the phone can pick it up.
+        cmd = (f"claude --resume {q} --remote-control {shlex.quote(title)}; rc=$?; if [ $rc -ne 0 ]; then "
                f"printf '\\n[mausi] claude --resume %s exited %s — leaving a shell here\\n' {q} \"$rc\"; "
                f"exec {shlex.quote(shell)} -l; fi")
         r = kitty("launch", "--type=tab", "--keep-focus", f"--cwd={cwd}", f"--tab-title={title}",

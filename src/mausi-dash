@@ -1340,7 +1340,8 @@ def move_into_kitty(action, task_title=""):
     title = os.path.basename(cwd) or "claude"
     q = shlex.quote(sid)
     shell = os.environ.get("SHELL", "/bin/zsh")
-    cmd = (f"claude --resume {q}; rc=$?; if [ $rc -ne 0 ]; then "
+    # Remote Control on, named for the tab, so the phone can pick it up.
+    cmd = (f"claude --resume {q} --remote-control {shlex.quote(title)}; rc=$?; if [ $rc -ne 0 ]; then "
            f"printf '\\n[mausi] claude --resume %s exited %s — leaving a shell here\\n' {q} \"$rc\"; "
            f"exec {shlex.quote(shell)} -l; fi")
     task_var = ["--var", f"claude_task={task_title}"] if task_title else []
@@ -3665,7 +3666,8 @@ def perform(action, verb="open"):
         proj = os.path.join(PROJECTS, re.sub(r"[^A-Za-z0-9]", "-", path))
         had = os.path.isdir(proj) and any(f.endswith(".jsonl") for f in os.listdir(proj))
         subprocess.run(["kitty", "@", "launch", "--type=tab", "--tab-title", f"💬 {name}", "--cwd", path,
-                        "--var", f"claude_title={name}", "claude", *(["--continue"] if had else [])],
+                        "--var", f"claude_title={name}", "claude", "--remote-control", name,
+                        *(["--continue"] if had else [])],
                        capture_output=True)
         return f"Claude in {name}" + (" (its last conversation)" if had else "")
     elif verb == "open" and action.get("tab"):
@@ -3713,7 +3715,10 @@ def perform(action, verb="open"):
         task_name = action.get("task") or (task["title"] if task else "")
         task_var = ["--var", f"claude_task={task_name}"] if task_name else []
         subprocess.run(["kitty", "@", "launch", "--type=tab", "--tab-title", f"💬 {name}", "--cwd", cwd,
-                        "--var", f"claude_title={name}", *task_var, "claude", prompt], capture_output=True)
+                        "--var", f"claude_title={name}", *task_var, "claude",
+                        # Named explicitly: a bare --remote-control takes the
+                        # prompt after it as its optional name.
+                        "--remote-control", name, prompt], capture_output=True)
     elif verb == "shell" and action.get("shell"):
         subprocess.run(["kitty", "@", "launch", "--type=tab", "--tab-title", f"sh {action['name']}",
                         *action["shell"]], capture_output=True)
