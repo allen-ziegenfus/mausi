@@ -3251,6 +3251,7 @@ class Ui:
         heads = heads[:max(1, box_h - 8)]
         top = row + 1 + len(heads)  # the first row of the mail itself
         inner_w, inner_h = box_w - 4, box_h - 3 - len(heads)
+        mb["page"] = max(1, inner_h - 2)  # space/b: a page, with 2 lines over from the last
         title = clip(f"{BOLD}{mb['subject']}{RESET}{CYAN}", box_w - 8)
         keys = ("j/k ↑↓ space scroll · d delete · s save · " + ("H mail · " if mb.get("raw") else "H headers · ") + ("" if mb["net"] or not RENDER_CMD else "i images · ")
                 + "o browser · f full screen · q close")
@@ -4433,7 +4434,7 @@ def _process_key(ui, key, wakes):
         return False
     if ui.mailbox:
         mb = ui.mailbox
-        page = max(1, shutil.get_terminal_size().lines - 10)
+        page = mb.get("page") or max(1, shutil.get_terminal_size().lines - 10)
         if key in ("j", "down"):
             ui.scroll_mail(3)
         elif key in ("k", "up"):
