@@ -173,6 +173,24 @@ def safe_id(value):
     return mid if MESSAGE_ID_RE.fullmatch(mid or "") else ""
 
 
+# A mail with no Message-ID (some automated senders) gets Zoho's own id in its
+# place: "zm-" and the digits of its X-ZM-MESSAGEID header. No real
+# Message-ID looks like that (they have an @). Zoho's IMAP search ignores the
+# value of a header like that one, but the id starts with the arrival time in
+# ms: find() looks at that day's mail and compares the header itself.
+ZOHO_ID = re.compile(r"zm-(\d+)")
+
+
+def mail_id(msg):
+    """The mail's id for the dashboard: its Message-ID, else zm-<Zoho's id>,
+    else "" (no usable id)."""
+    mid = safe_id(msg.get("Message-ID"))
+    if mid:
+        return mid
+    zm = re.sub(r"\s+", "", str(msg.get("X-ZM-MESSAGEID") or ""))
+    return f"zm-{zm}" if zm.isdigit() else ""
+
+
 def checked_id(mid):
     """mid if it can go into an IMAP or a local-copy command as it is; ids come
     from mail, so one with spaces, quotes, brackets or control characters
@@ -213,22 +231,32 @@ def find(imap, wanted, readonly=True, hint=None):
     if hint:
         order = [f for f in order if f[1] == hint] + [f for f in order if f[1] != hint]
     mid = checked_id(wanted)
+    zoho = ZOHO_ID.fullmatch(mid)
+    header, value = ("X-ZM-MESSAGEID", zoho.group(1)) if zoho else ("Message-ID", mid)
+    query = ("HEADER", header, f'"{value}"')
+    if zoho:
+        try:
+            day = datetime.date.fromtimestamp(int(value[:13]) / 1000)
+            query = ("SINCE", (day - datetime.timedelta(days=1)).strftime("%d-%b-%Y"),
+                     "BEFORE", (day + datetime.timedelta(days=2)).strftime("%d-%b-%Y"))
+        except (ValueError, OverflowError, OSError):
+            query = ("ALL",)
     for name, shown in order:
         if imap.select(name, readonly=readonly)[0] != "OK":
             continue
-        _, data = imap.uid("search", None, "HEADER", "Message-ID", f'"{mid}"')
+        _, data = imap.uid("search", None, *query)
         uids = data[0].split() if data and data[0] else []
         if not uids:
             continue
         # HEADER matches substrings: take the mail whose id is exactly this one
-        _, rows = imap.uid("fetch", b",".join(uids), "(UID BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)])")
+        _, rows = imap.uid("fetch", b",".join(uids), f"(UID BODY.PEEK[HEADER.FIELDS ({header.upper()})])")
         for r in reversed(rows or []):
             if isinstance(r, tuple):
-                got = email.message_from_bytes(r[1]).get("Message-ID")
+                got = email.message_from_bytes(r[1]).get(header)
                 uid = re.search(rb"UID (\d+)", r[0])
-                if uid and message_id(got) == mid:
+                if uid and message_id(got) == value:
                     return shown, uid.group(1)
-    raise SystemExit(f"no mail with Message-ID {mid}")
+    raise SystemExit(f"no mail with {header} {value}")
 
 
 def summary(meta, raw, mine, web, folder=None):
@@ -247,7 +275,7 @@ def summary(meta, raw, mine, web, folder=None):
            "list": bool(msg.get("List-Id") or msg.get("List-Unsubscribe")), "to_me": bool(to & mine),
            # an id that couldn't be used safely (quotes, brackets, spaces) isn't given out at all:
            # it could be typed into a shell or a command
-           "message_id": safe_id(msg.get("Message-ID")), "url": web, "body": snippet(msg)}
+           "message_id": mail_id(msg), "url": web, "body": snippet(msg)}
     # hashed thread ids (own id, then In-Reply-To/References): enough to tell a
     # reply from its mail, without passing ids from mail around
     out["id_key"] = id_key(msg.get("Message-ID"))
