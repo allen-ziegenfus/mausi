@@ -3245,19 +3245,25 @@ class Ui:
         mb = self.mailbox
         box_w, box_h = max(30, width - 6), max(8, height - 4)
         row, col = 3, (width - box_w) // 2  # 1-based row of the top border, 0-based column
-        inner_w, inner_h = box_w - 4, box_h - 4
+        info = _mail_info.get(mb["id"]) or {}
+        # From, To, Cc… once the mail is in (until then the sender from the list)
+        heads = info.get("headers") or [("From", mb["from"])]
+        heads = heads[:max(1, box_h - 8)]
+        top = row + 1 + len(heads)  # the first row of the mail itself
+        inner_w, inner_h = box_w - 4, box_h - 3 - len(heads)
         title = clip(f"{BOLD}{mb['subject']}{RESET}{CYAN}", box_w - 8)
-        keys = ("j/k ↑↓ space scroll · d delete · s save · " + ("" if mb["net"] or not RENDER_CMD else "i images · ")
+        keys = ("j/k ↑↓ space scroll · d delete · s save · " + ("H mail · " if mb.get("raw") else "H headers · ") + ("" if mb["net"] or not RENDER_CMD else "i images · ")
                 + "o browser · f full screen · q close")
-        out = [f"\033[{row};{col + 1}H{CYAN}╭─ {title} " + "─" * max(0, box_w - 5 - visible_len(title)) + f"╮{RESET}",
-               f"\033[{row + 1};{col + 1}H{CYAN}│{RESET} {fit(DIM + mb['from'] + RESET, inner_w)} {CYAN}│{RESET}"]
-        for r in range(row + 2, row + box_h - 1):
+        out = [f"\033[{row};{col + 1}H{CYAN}╭─ {title} " + "─" * max(0, box_w - 5 - visible_len(title)) + f"╮{RESET}"]
+        for i, (name, value) in enumerate(heads):
+            out.append(f"\033[{row + 1 + i};{col + 1}H{CYAN}│{RESET} "
+                       f"{fit(f'{DIM}{name + chr(58):<9}{RESET}{value}', inner_w)} {CYAN}│{RESET}")
+        for r in range(top, row + box_h - 1):
             out.append(f"\033[{r};{col + 1}H{CYAN}│{RESET}{' ' * (box_w - 2)}{CYAN}│{RESET}")
         html = mail_html(mb["id"], mb["html"])
         kind, what = mail_view(mb["id"], html, mb["net"])
         if kind == "busy" and mb["net"]:  # the plain rendering while the images load
             kind, what = mail_view(mb["id"], True)
-        info = _mail_info.get(mb["id"]) or {}
         if info and not mb.get("save") and (kind == "busy" or kind == "failed" and mb["html"] is None):
             kind, what = "text", info["text"]  # its text while it renders (or if it can't); s waits for it
         if info.get("has_html") and RENDER_CMD:
@@ -3266,19 +3272,21 @@ class Ui:
             # s asked for it; now it's there (with images: once they've loaded)
             mb["save"] = False
             self.say(save_mail(mb, kind, what), 4)
+        if mb.get("raw"):  # H: every header as it came, in place of the mail
+            kind, what = ("text", info["raw_headers"]) if info.get("raw_headers") else ("busy", None)
         seq = ""
         if kind == "text":
             lines = wrap_text(what, min(inner_w, 110))
             mb["total"] = len(lines)
             mb["scroll"] = max(0, min(mb["scroll"], mb["total"] - inner_h))
             left = col + 2 + max(0, (inner_w - min(inner_w, 110)) // 2)
-            seq = "".join(f"\033[{row + 2 + i};{left + 1}H{l}"
+            seq = "".join(f"\033[{top + i};{left + 1}H{l}"
                           for i, l in enumerate(lines[mb["scroll"]:mb["scroll"] + inner_h]))
         elif kind == "png":
-            seq, mb["total"] = place_png(what, row + 2, col + 2, inner_h, inner_w, mb["scroll"])
+            seq, mb["total"] = place_png(what, top, col + 2, inner_h, inner_w, mb["scroll"])
             mb["scroll"] = max(0, min(mb["scroll"], mb["total"] - inner_h))
         else:
-            seq = f"\033[{row + 3};{col + 4}H{DIM}{'no preview — o opens it in the browser' if kind == 'failed' else 'loading…'}{RESET}"
+            seq = f"\033[{top + 1};{col + 4}H{DIM}{'no preview — o opens it in the browser' if kind == 'failed' else 'loading…'}{RESET}"
         if kind in ("text", "png"):
             pct = 100 if mb["total"] <= inner_h else int(100 * (mb["scroll"] + inner_h) / mb["total"])
             keys += f" · {min(pct, 100)}%"
@@ -3677,6 +3685,23 @@ def mail_view(message_id, html=False, network=False):
     return "busy", None
 
 
+def mail_headers(msg):
+    """[(name, value)] for the top of the mail box: From, To, Cc, Reply-To
+    (when it isn't From) and Date, decoded, one line each, cleaned."""
+    out = []
+    for name in ("From", "To", "Cc", "Reply-To", "Date"):
+        try:
+            value = msg.get(name)
+            if name == "Date" and value is not None and getattr(value, "datetime", None):
+                value = value.datetime.astimezone().strftime("%Y-%m-%d %H:%M (%a)")
+        except (TypeError, ValueError):  # a malformed header: show it as it came
+            value = msg.get(name, failobj=None)
+        value = cfg.clean(re.sub(r"\s+", " ", str(value or ""))).strip()
+        if value and not (name == "Reply-To" and out and value == out[0][1]):
+            out.append((name, value))
+    return out
+
+
 def _mail_worker(message_id, path, render, network):
     """Fetch the mail (once) and, if render, render it."""
     import email
@@ -3700,7 +3725,9 @@ def _mail_worker(message_id, path, render, network):
             plain = good if good is not None else (text if text and len(text.split()) >= len(
                 v.html_text(source).split()) / 2 else v.html_text(source))
             # cleaned: mail text must not reach the terminal with escape sequences
+            raw_head = re.split(rb"\r?\n\r?\n", r.stdout, maxsplit=1)[0]
             info = {"text": cfg.clean(plain) or "(no text)", "has_html": bool(source),
+                    "headers": mail_headers(msg), "raw_headers": cfg.clean(raw_head.decode("utf-8", "replace")),
                     "designed": bool(source) and good is None,
                     "source": source or f"<pre>{_html.escape(text or '')}</pre>", "cids": cids}
             if len(_mail_info) > 200:
@@ -4421,8 +4448,11 @@ def _process_key(ui, key, wakes):
             mb["scroll"] = mb.get("total", 0)
         elif key == "i" and not mb["net"]:
             mb["net"], mb["scroll"] = True, 0
+        elif key == "H":
+            mb["raw"], mb["scroll"] = not mb.get("raw"), 0
         elif key == "h":
             mb["html"], mb["net"], mb["scroll"] = not (mail_html(mb["id"], mb["html"]) or mb["net"]), False, 0
+            mb["raw"] = False
         elif key == "o":
             info = _mail_info.get(mb["id"]) or {}
             if info.get("source"):
