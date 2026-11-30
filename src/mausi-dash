@@ -2386,6 +2386,14 @@ def meeting_lines(detail=False):
             lines += meeting_extra(e)
     if len(lines) == first:
         lines.append((f"  {DIM}no meetings{RESET}", None))
+    if not detail:  # a glance at tomorrow: its first event with a time
+        e = next((e for e in later.get("events", []) if not e.get("allday")), None)
+        if e:
+            span = f"{e['start'][11:16]}–{e['end'][11:16]}"
+            action = {"detail": ("tomorrow " + span + (f" · {e['location']}" if e.get("location") else ""), e["title"])}
+            if e.get("meet"):
+                action["open"] = e["meet"]
+            lines.append((f"  {DIM}tomorrow {span}  {e['title']}{RESET}", action))
     if detail:
         lines += [("", None), (f"{BOLD}Tomorrow{RESET}", None)]
         for e in later.get("events", []):
