@@ -154,9 +154,11 @@ def clip(text, n=400):
 
 def worked_on(board, since, notes=None, extra=()):
     """([(task, keys, notes)] on this board's work, [...] other work): the
-    tasks with notes added since then. Tasks in extra count as the board's."""
+    tasks with notes added since then. Tasks in extra, or with one of the
+    board's "keywords", count as the board's."""
     notes = task_notes(since) if notes is None else notes
     refs = set(board.get("refs") or []) | {i.get("ref") for i in board.get("items") or []}
+    kw = set(board.get("keywords") or [])
     by_id = {t["id"]: t for t in tasks.load_all()} if notes else {}
     ours, other = [], []
     for tid, lines in sorted(notes.items()):
@@ -164,7 +166,8 @@ def worked_on(board, since, notes=None, extra=()):
         if not t:
             continue
         keys = tasks.task_tickets(t)
-        on_board = tid in extra or bool(refs & set(keys)) or any(refs & set(tasks.KEY_RE.findall(n)) for n in lines)
+        on_board = (tid in extra or bool(kw & set(t.get("keywords") or [])) or bool(refs & set(keys))
+                    or any(refs & set(tasks.KEY_RE.findall(n)) for n in lines))
         (ours if on_board else other).append((t, keys, lines))
     return ours, other
 
