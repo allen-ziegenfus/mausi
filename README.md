@@ -161,7 +161,8 @@ Each of these is off until you configure it:
   say (done / next / blocked) from the board, the task notes since the last
   standup and your PRs, or a plain "you have no update" when there's nothing;
   it shows as Standup in Now (Enter copies). `mausi-standup --board NAME`
-  drafts one now.
+  drafts one now; add `--since 2026-11-25T11:00` (or `3d`) when meetings moved
+  or were skipped, and `--task ID` to count a task as the board's work.
 - **`[projects]`**: folders you work on often, in named groups
   (`personal = ["~/src/app", "~/src/tools-*", "~/src/{a,b}"]`). Adds the Projects
   section to Now: each folder's git state (branch, uncommitted changes, last

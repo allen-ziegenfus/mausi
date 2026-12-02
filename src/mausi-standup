@@ -26,6 +26,10 @@ dashboard shows what piles up between one standup and the next.
     mausi-standup --board NAME     # draft this board's standup now (part of its title)
     mausi-standup --digest [--board NAME]   # print what would be sent, and stop
     mausi-standup --print          # print the last drafts
+    mausi-standup --board NAME --since 2026-11-25[T11:00]|3d
+                                   # cover a longer window, when meetings moved or were skipped
+    mausi-standup --board NAME --task AZ-12 [--task AZ-13]
+                                   # count these tasks as the board's work
 
 [standup] in the config: enabled (the collector runs it every minute; it only
 calls Claude when a standup is due), lead_minutes (how long before the
@@ -148,9 +152,9 @@ def clip(text, n=400):
     return text if len(text) <= n else text[:n - 1] + "…"
 
 
-def worked_on(board, since, notes=None):
+def worked_on(board, since, notes=None, extra=()):
     """([(task, keys, notes)] on this board's work, [...] other work): the
-    tasks with notes added since then."""
+    tasks with notes added since then. Tasks in extra count as the board's."""
     notes = task_notes(since) if notes is None else notes
     refs = set(board.get("refs") or []) | {i.get("ref") for i in board.get("items") or []}
     by_id = {t["id"]: t for t in tasks.load_all()} if notes else {}
@@ -160,7 +164,7 @@ def worked_on(board, since, notes=None):
         if not t:
             continue
         keys = tasks.task_tickets(t)
-        on_board = bool(refs & set(keys)) or any(refs & set(tasks.KEY_RE.findall(n)) for n in lines)
+        on_board = tid in extra or bool(refs & set(keys)) or any(refs & set(tasks.KEY_RE.findall(n)) for n in lines)
         (ours if on_board else other).append((t, keys, lines))
     return ours, other
 
@@ -205,15 +209,23 @@ def progress(doc, board, since, notes):
                     for p in on_board]}
 
 
-def digest(doc, board, start):
-    since = since_last(start)
+def parse_since(s):
+    """--since: YYYY-MM-DD, YYYY-MM-DDTHH:MM, or a number of days back (3d)."""
+    m = re.fullmatch(r"(\d+)d", s or "")
+    if m:
+        return time.time() - int(m.group(1)) * 86400
+    return parse_time(s)
+
+
+def digest(doc, board, start, since=None, extra=()):
+    since = since or since_last(start)
     out = [f"Standup for board {board['title']} at {time.strftime('%a %H:%M', time.localtime(start))}; "
            f"the last one was {time.strftime('%a %Y-%m-%d %H:%M', time.localtime(since))}."]
     out.append("## The board")
     out += [f"- {clip(line)}" for line in (board.get("digest") or [])[:40]]
 
     ours, other = [], []
-    for part, found in zip((ours, other), worked_on(board, since)):
+    for part, found in zip((ours, other), worked_on(board, since, extra=extra)):
         for t, keys, lines in found:
             part.append(f"### {t['id']} {clip(t.get('title'), 120)}" + (f" ({', '.join(keys)})" if keys else ""))
             part += [f"- {clip(n, 600)}" for n in lines[-8:]]
@@ -268,7 +280,8 @@ def as_text(d):
     lines = []
     if d.get("nudge"):
         lines.append(f"⚠ {d['nudge']}")
-    for title, key in (("Yesterday", "yesterday"), ("Today", "today"), ("Blockers", "blockers")):
+    done = f"Since {d['since']}" if d.get("since") else "Yesterday"
+    for title, key in ((done, "yesterday"), ("Today", "today"), ("Blockers", "blockers")):
         if d.get(key):
             lines.append(f"{title}:")
             lines += [f"• {x}" for x in d[key]]
@@ -290,13 +303,14 @@ def save(state):
     cfg.write_atomic(STANDUP, json.dumps(state))
 
 
-def draft(doc, board, ev):
+def draft(doc, board, ev, since=None, extra=()):
     start = parse_time(ev["start"]) if ev else time.time()
-    text = digest(doc, board, start)
+    text = digest(doc, board, start, since, extra)
     answer, cost, error = ask(text)
     d = {**(answer or {}), "board": board["title"], "name": board["standup"],
          "meeting": ev.get("title") if ev else None, "start": ev.get("start") if ev else None,
-         "day": time.strftime("%Y-%m-%d"), "at": time.time(), "cost": cost, "error": error}
+         "day": time.strftime("%Y-%m-%d"), "at": time.time(), "cost": cost, "error": error,
+         "since": time.strftime("%a %b %d", time.localtime(since)) if since else None}
     d["text"] = as_text(d)
     return d
 
@@ -312,6 +326,16 @@ def main(args):
             print(f"## {d['board']} · {d.get('meeting') or ''} {str(d.get('start') or '')[11:16]}\n{d['text']}\n")
         return 0
     want = args[args.index("--board") + 1].lower() if "--board" in args and args.index("--board") + 1 < len(args) else None
+    since = None
+    if "--since" in args:
+        since = parse_since(args[args.index("--since") + 1] if args.index("--since") + 1 < len(args) else "")
+        if since is None or not want:
+            print("--since needs --board NAME and YYYY-MM-DD, YYYY-MM-DDTHH:MM or Nd", file=sys.stderr)
+            return 1
+    extra = {a.upper() for i, a in enumerate(args[1:]) if args[i] == "--task"}
+    if extra and not want:
+        print("--task needs --board NAME", file=sys.stderr)
+        return 1
     found = standups(doc)
     if want:
         found = [(b, ev) for b, ev in found if want in b["title"].lower() or want in b["standup"].lower()]
@@ -320,7 +344,7 @@ def main(args):
             return 1
     if "--digest" in args:
         for b, ev in found:
-            print(digest(doc, b, parse_time(ev["start"]) if ev else time.time()), end="\n\n")
+            print(digest(doc, b, parse_time(ev["start"]) if ev else time.time(), since, extra), end="\n\n")
         return 0
     today = time.strftime("%Y-%m-%d")
     # A draft stays until the board's next standup replaces it; boards that
@@ -334,7 +358,7 @@ def main(args):
             start = parse_time(ev["start"]) if ev else None
             if start is None or not (start - lead() <= now <= start + 600) or drafts.get(key, {}).get("day") == today:
                 continue
-        drafts[key] = draft(doc, b, ev)
+        drafts[key] = draft(doc, b, ev, since, extra)
         if "--quiet" not in args:
             print(f"## {b['title']}\n{drafts[key]['text']}\n")
     done = {}
