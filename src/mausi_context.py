@@ -258,41 +258,285 @@ def fetch_calendar(hard=False):
     return {"today": today, "tomorrow": later}, None
 
 
-def kubectl_json(*args):
-    out = run(["kubectl", *args, "-o", "json", "--request-timeout=3s"], 6)
+KUBE_DIR = os.path.join(os.environ.get("XDG_RUNTIME_DIR") or cfg.CACHE_DIR, "mausi-kube")
+
+
+def kubectl_json(kube_args, *args, timeout=3):
+    out = run(["kubectl", *kube_args, *args, "-o", "json", f"--request-timeout={timeout}s"], timeout + 3)
     try:
         return json.loads(out) if out else None
     except json.JSONDecodeError:
         return None
 
 
+def local_server(url):
+    """Whether a kubeconfig server URL is on this machine (loopback, a private
+    or Docker address): only those are polled, never a remote cluster that
+    would be slow or ask for a login every 15 s."""
+    import ipaddress
+    import urllib.parse
+    host = (urllib.parse.urlparse(url or "").hostname or "").lower()
+    if host in ("localhost", "host.docker.internal", "0.0.0.0") or host.endswith(".localhost"):
+        return True
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return ip.is_loopback or ip.is_private or ip.is_unspecified
+
+
+def k3s_kubeconfig(container):
+    """A host kubeconfig for a plain k3s container (one k3d doesn't manage,
+    e.g. a docker compose stack): its admin config with 127.0.0.1 swapped for
+    the container's IP, which the host reaches without a published port.
+    Kept in $XDG_RUNTIME_DIR (tmpfs, 0600): it holds admin credentials."""
+    name = container["Names"]
+    ip = (run(["docker", "inspect", "-f", "{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}", name]) or "").split()
+    if not ip:
+        return None, None
+    path = os.path.join(KUBE_DIR, f"{name}.yaml")
+    stamp = f"# mausi: {container.get('ID', '')} {ip[0]}\n"
+    try:
+        with open(path) as f:
+            if f.readline() == stamp:
+                return path, f"https://{ip[0]}:6443"
+    except OSError:
+        pass
+    text = run(["docker", "exec", name, "cat", "/etc/rancher/k3s/k3s.yaml"])
+    if not text:
+        return None, None
+    os.makedirs(KUBE_DIR, mode=0o700, exist_ok=True)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(stamp + text.replace("127.0.0.1", ip[0]))
+    return path, f"https://{ip[0]}:6443"
+
+
+def discover_clusters(containers, k3d):
+    """Every local cluster: k3d clusters, k3s containers k3d doesn't manage,
+    and the kubeconfig's other contexts with a local server. Each is
+    {name, kind, args (kubectl flags to reach it), server, running, current}."""
+    clusters, servers = [], set()
+    view = kubectl_json([], "config", "view") or {}
+    current = view.get("current-context", "")
+    server_of = {c["name"]: c.get("cluster", {}).get("server") for c in view.get("clusters", [])}
+    contexts = {c["name"]: server_of.get(c.get("context", {}).get("cluster")) for c in view.get("contexts", [])}
+
+    for c in k3d:
+        nodes = c.get("nodes", [])
+        ctx = f"k3d-{c['name']}"
+        running = any(n.get("State", {}).get("Running") for n in nodes)
+        clusters.append({"name": c["name"], "kind": "k3d", "args": ["--context", ctx] if ctx in contexts else None,
+                         "server": contexts.get(ctx), "running": running, "current": ctx == current,
+                         "nodes_up": sum(1 for n in nodes if n.get("State", {}).get("Running")), "nodes_total": len(nodes)})
+        servers.add(contexts.get(ctx))
+
+    for c in containers or []:
+        labels = c.get("Labels", "")
+        if "rancher/k3s" not in c.get("Image", "") or "k3d.cluster=" in labels:
+            continue
+        project = re.search(r"com\.docker\.compose\.project=([^,]+)", labels)
+        path, server = k3s_kubeconfig(c)
+        clusters.append({"name": project.group(1) if project else c["Names"], "kind": "k3s", "container": c["Names"],
+                         "args": ["--kubeconfig", path] if path else None, "server": server, "running": True,
+                         "current": server is not None and contexts.get(current) == server})
+        servers.add(server)
+
+    for ctx, server in contexts.items():
+        if server in servers or not local_server(server) or ctx.startswith("k3d-"):
+            continue
+        clusters.append({"name": ctx, "kind": "context", "args": ["--context", ctx], "server": server,
+                         "running": None, "current": ctx == current})  # running: unknown until asked
+        servers.add(server)
+    return clusters
+
+
+def query_cluster(cluster):
+    """Fill a cluster's pods, nodes and hosts ({"<ns>/<service>": host}, from
+    Ingress and Gateway API HTTPRoutes); pods None = unreachable."""
+    cluster.update(pods=None, nodes=[], hosts={})
+    if not cluster["args"] or cluster["running"] is False:
+        return
+    objs = kubectl_json(cluster["args"], "get", "pods,nodes,ingress", "-A")
+    if objs is None:
+        if cluster["running"] is None:
+            cluster["running"] = False  # a context nobody answers on: a stopped cluster
+        return
+    cluster["running"] = True
+    items = objs.get("items", [])
+    cluster["pods"] = [i for i in items if i.get("kind") == "Pod"]
+    cluster["nodes"] = [i for i in items if i.get("kind") == "Node"]
+    for ing in (i for i in items if i.get("kind") == "Ingress"):
+        ns = ing["metadata"]["namespace"]
+        for rule in ing["spec"].get("rules", []):
+            for path in rule.get("http", {}).get("paths", []):
+                svc = path.get("backend", {}).get("service", {}).get("name")
+                if svc and rule.get("host"):
+                    cluster["hosts"].setdefault(f"{ns}/{svc}", rule["host"])
+    routes = kubectl_json(cluster["args"], "get", "httproutes.gateway.networking.k8s.io", "-A") or {"items": []}
+    for route in routes["items"]:
+        ns = route["metadata"]["namespace"]
+        hosts = route["spec"].get("hostnames") or []
+        for rule in route["spec"].get("rules", []):
+            for ref in rule.get("backendRefs", []):
+                if hosts and ref.get("name"):
+                    cluster["hosts"].setdefault(f"{ns}/{ref['name']}", hosts[0])
+
+
+def docker_stats():
+    """{container name: {"cpu": %, "mem": bytes, "mem_pct": %}} from docker stats."""
+    out = run(["docker", "stats", "--no-stream", "--format", "{{json .}}"], 10) or ""
+    units = {"b": 1, "kib": 1 << 10, "mib": 1 << 20, "gib": 1 << 30, "tib": 1 << 40, "kb": 1e3, "mb": 1e6, "gb": 1e9}
+    stats = {}
+    for line in out.splitlines():
+        try:
+            s = json.loads(line)
+            used = re.match(r"([\d.]+)\s*([A-Za-z]+)", s["MemUsage"])
+            stats[s["Name"]] = {"cpu": float(s["CPUPerc"].rstrip("%") or 0),
+                                "mem": int(float(used.group(1)) * units.get(used.group(2).lower(), 1)) if used else 0,
+                                "mem_pct": float(s["MemPerc"].rstrip("%") or 0)}
+        except (ValueError, KeyError, json.JSONDecodeError):
+            continue
+    return stats
+
+
 def fetch_infra(hard=False):
-    """{"docker": [...] | None, "k3d": [...], "kube": {ctx, pods, nodes,
-    hosts: {"<namespace>/<service>": host}} | None}."""
-    data = {"docker": None, "k3d": [], "kube": None}
+    """{"docker": [...] | None, "stats": {name: {cpu, mem, mem_pct}}, "k3d": [...],
+    "clusters": [{name, kind, server, running, current, pods, nodes, hosts}],
+    "kube": the current context's cluster {ctx, pods, nodes, hosts} | None}."""
+    data = {"docker": None, "stats": {}, "k3d": [], "clusters": []}
     out = run(["docker", "ps", "--format", "{{json .}}"])
     if out is not None:
-        data["docker"] = [json.loads(l) for l in out.splitlines() if l.strip()]
+        data["docker"] = [json.loads(line) for line in out.splitlines() if line.strip()]
     out = run(["k3d", "cluster", "list", "-o", "json"])
     data["k3d"] = json.loads(out) if out else []
 
-    ctx = (run(["kubectl", "config", "current-context"]) or "").strip()
-    if ctx:
-        pods = kubectl_json("get", "pods", "-A")
-        kube = {"ctx": ctx, "pods": None, "nodes": [], "hosts": {}}
-        if pods is not None:
-            kube["pods"] = pods["items"]
-            kube["nodes"] = (kubectl_json("get", "nodes") or {"items": []})["items"]
-            # Ingress hosts by backend service, so a pod row can open its app.
-            for ing in (kubectl_json("get", "ingress", "-A") or {"items": []})["items"]:
-                ns = ing["metadata"]["namespace"]
-                for rule in ing["spec"].get("rules", []):
-                    for path in rule.get("http", {}).get("paths", []):
-                        svc = path.get("backend", {}).get("service", {}).get("name")
-                        if svc and rule.get("host"):
-                            kube["hosts"].setdefault(f"{ns}/{svc}", rule["host"])
-        data["kube"] = kube
+    clusters = discover_clusters(data["docker"], data["k3d"])
+    threads = [threading.Thread(target=query_cluster, args=(c,)) for c in clusters]
+    stats = {}
+    if data["docker"]:
+        threads.append(threading.Thread(target=lambda: stats.update(docker_stats())))
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    data["stats"] = stats
+    data["clusters"] = clusters
+    # "kube": the current context's cluster alone, as before the cluster list
+    current = next((c for c in clusters if c["current"] and c.get("pods") is not None), None)
+    data["kube"] = current and {"ctx": current["name"], "pods": current["pods"], "nodes": current["nodes"],
+                                "hosts": current["hosts"]}
     return data, None
+
+
+# --- the system: load, memory, disks, the busiest processes ----------------
+
+_cpu_prev = {}  # pid: (utime + stime ticks, when), for CPU % since the last fetch
+_cpu_total_prev = [None]
+CLK_TCK = os.sysconf("SC_CLK_TCK") if hasattr(os, "sysconf") else 100
+PAGE = os.sysconf("SC_PAGE_SIZE") if hasattr(os, "sysconf") else 4096
+REAL_FS = {"ext4", "ext3", "xfs", "btrfs", "zfs", "f2fs", "vfat", "exfat", "ntfs3", "fuseblk", "bcachefs"}
+
+
+def meminfo():
+    info = {}
+    with open("/proc/meminfo") as f:
+        for line in f:
+            key, _, value = line.partition(":")
+            info[key] = int(value.split()[0]) * 1024
+    return {"total": info["MemTotal"], "available": info["MemAvailable"],
+            "swap_total": info.get("SwapTotal", 0), "swap_used": info.get("SwapTotal", 0) - info.get("SwapFree", 0)}
+
+
+def cpu_busy():
+    """Whole-machine CPU % since the last call (None the first time)."""
+    with open("/proc/stat") as f:
+        fields = [int(x) for x in f.readline().split()[1:]]
+    idle, total = fields[3] + fields[4], sum(fields[:8])
+    prev, _cpu_total_prev[0] = _cpu_total_prev[0], (idle, total)
+    if not prev or total == prev[1]:
+        return None
+    return round(100 * (1 - (idle - prev[0]) / (total - prev[1])), 1)
+
+
+def disks():
+    seen, out = set(), []
+    with open("/proc/mounts") as f:
+        for line in f:
+            dev, mount, fstype = line.split()[:3]
+            if fstype not in REAL_FS or dev in seen:
+                continue
+            seen.add(dev)
+            try:
+                st = os.statvfs(mount.replace("\\040", " "))
+            except OSError:
+                continue
+            total = st.f_blocks * st.f_frsize
+            if total:
+                out.append({"mount": mount, "device": dev, "fs": fstype, "total": total,
+                            "free": st.f_bavail * st.f_frsize, "used": (st.f_blocks - st.f_bfree) * st.f_frsize})
+    return out
+
+
+def processes():
+    """Every process: pid, ppid, user id, name, command line, rss, CPU % since
+    the last fetch (None on the first)."""
+    now, procs, seen = time.monotonic(), [], set()
+    for pid_dir in glob.glob("/proc/[0-9]*"):
+        try:
+            with open(f"{pid_dir}/stat") as f:
+                stat = f.read()
+            with open(f"{pid_dir}/cmdline", "rb") as f:
+                cmd = f.read().replace(b"\0", b" ").decode(errors="replace").strip()
+            uid = os.stat(pid_dir).st_uid
+        except OSError:
+            continue  # gone meanwhile
+        name = stat[stat.index("(") + 1:stat.rindex(")")]
+        rest = stat[stat.rindex(")") + 2:].split()
+        pid, ticks, rss = int(pid_dir[6:]), int(rest[11]) + int(rest[12]), int(rest[21]) * PAGE
+        if rss == 0 and not cmd:
+            continue  # kernel threads
+        seen.add(pid)
+        prev = _cpu_prev.get(pid)
+        cpu = round(100 * (ticks - prev[0]) / CLK_TCK / (now - prev[1]), 1) if prev and now > prev[1] else None
+        _cpu_prev[pid] = (ticks, now)
+        procs.append({"pid": pid, "ppid": int(rest[1]), "uid": uid, "name": name, "cmd": cmd[:300], "rss": rss, "cpu": cpu})
+    for pid in set(_cpu_prev) - seen:
+        del _cpu_prev[pid]
+    return procs
+
+
+PROCS_KEEP = 25  # the busiest by CPU and by memory, each
+
+
+def fetch_system(hard=False):
+    """{"load": [1, 5, 15 min], "cpus", "cpu": %, "uptime": s, "mem": {...},
+    "disks": [...], "top_cpu": [procs], "top_mem": [procs], "apps": [{name,
+    count, rss, cpu}]} (apps: processes summed by name, e.g. every chrome)."""
+    if not os.path.exists("/proc/meminfo"):
+        return None, "system status needs Linux (/proc)"
+    first = not _cpu_prev
+    procs = processes()
+    cpu = cpu_busy()
+    if first:  # no CPU % without a previous sample: take one a moment later
+        time.sleep(0.5)
+        procs = processes()
+        cpu = cpu_busy()
+    with open("/proc/loadavg") as f:
+        load = [float(x) for x in f.read().split()[:3]]
+    with open("/proc/uptime") as f:
+        uptime = float(f.read().split()[0])
+    apps = {}
+    for p in procs:
+        a = apps.setdefault(p["name"], {"name": p["name"], "count": 0, "rss": 0, "cpu": 0.0})
+        a["count"] += 1
+        a["rss"] += p["rss"]
+        a["cpu"] = round(a["cpu"] + (p["cpu"] or 0), 1)
+    return {"load": load, "cpus": os.cpu_count(), "cpu": cpu, "uptime": int(uptime), "mem": meminfo(),
+            "disks": disks(), "procs": len(procs),
+            "top_cpu": sorted(procs, key=lambda p: -(p["cpu"] or 0))[:PROCS_KEEP],
+            "top_mem": sorted(procs, key=lambda p: -p["rss"])[:PROCS_KEEP],
+            "apps": sorted(apps.values(), key=lambda a: -a["rss"])[:PROCS_KEEP]}, None
 
 
 # Chromium web apps put their site first in the body:
@@ -500,6 +744,7 @@ SOURCES = {
     "projects": (fetch_projects, 60, bool(cfg.config().get("projects"))),
     "notifications": (fetch_notifications, 2, True),  # cheap: re-read only when the log changes
     "infra": (fetch_infra, 15, True),
+    "system": (fetch_system, 5, True),
     "sessions": (fetch_sessions, 15, True),
     "triage": (fetch_triage, 60, bool(cfg.get("triage", "enabled"))),
     "standup": (fetch_standup, 60, bool(cfg.get("standup", "enabled")) and cfg.BOARD),

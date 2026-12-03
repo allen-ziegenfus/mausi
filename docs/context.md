@@ -40,7 +40,8 @@ A source missing from `sources` is not configured. Refresh intervals are in
 | `mail` | 2 min | the `[commands] mail` output: `{"unread": [{id, from, subject, date, url, ...}], ...}` |
 | `calendar` | 2 min | `{"today": <[commands] calendar output: {events, synced, running}>, "tomorrow": {events}}` |
 | `notifications` | when the log changes | `{"items": [{ts, id, app, label, url, summary, body}], "dismissed": {"before": epoch, "ids": ["<ts>\|<label>\|<summary>"]}}`, newest first, the last 3 days. `label` is the web app for Chromium ones (Slack, Mail, Jira, Meet, GitHub…). Slack messages are the items labelled `Slack` |
-| `infra` | 15 s | `{"docker": [docker ps rows] \| null, "k3d": [clusters], "kube": {ctx, pods, nodes, hosts: {"<ns>/<service>": host}} \| null}` |
+| `infra` | 15 s | `{"docker": [docker ps rows] \| null, "stats": {"<container>": {cpu, mem, mem_pct}}, "k3d": [clusters], "clusters": [{name, kind: k3d\|k3s\|context, args (kubectl flags), server, running, current, pods, nodes, hosts: {"<ns>/<service>": host}}], "kube": <the current context's cluster: {ctx, pods, nodes, hosts}> \| null}`. `clusters` is every local cluster: k3d clusters, k3s containers k3d doesn't manage (their kubeconfig is written to `$XDG_RUNTIME_DIR/mausi-kube/`), and kubeconfig contexts whose server is local; hosts come from Ingress and Gateway API HTTPRoutes |
+| `system` | 5 s | `{"load": [1, 5, 15 min], "cpus", "cpu": %, "uptime": s, "mem": {total, available, swap_total, swap_used}, "disks": [{mount, device, fs, total, used, free}], "procs": count, "top_cpu": [procs], "top_mem": [procs], "apps": [{name, count, rss, cpu}]}`; a proc is `{pid, ppid, uid, name, cmd, rss, cpu}` (CPU % since the last fetch). Linux only (`/proc`) |
 | `sessions` | 15 s | `[{cwd, session}]`, the running Claude Code sessions |
 
 Readers should treat unknown keys as optional: sources and fields are added

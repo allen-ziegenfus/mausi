@@ -138,6 +138,7 @@ SAVE_DIR = os.path.expanduser(cfg.get("mail", "save_dir") or "~/Downloads")     
 PICKER = os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), "kitty", "picker.py")
 WORKTREE_CMD = shlex.split(os.path.expanduser(cfg.get("commands", "worktree")))  # [] = no w key
 VIEWS = ("Now", "Work")
+SYSTEM_VIEWS = ("System", "Containers")  # the System view's columns (v from the task view)
 NOTIFICATIONS = cfg.data_path("notifications", "log", "notifications.jsonl")
 NOTIFY_WINDOW = 3 * 3600
 NOTIFY_MAX = 8
@@ -188,7 +189,8 @@ MAGENTA = "\033[35m"
 # kitty tab, s).
 # Each section is drawn from raw data kept by its background thread, either
 # compact (the dashboard) or detailed (zoomed full screen with z).
-infra_data = None  # {"docker": [...] | None, "k3d": [...], "kube": {...} | None}
+infra_data = None  # {"docker": [...] | None, "stats": {...}, "k3d": [...], "clusters": [...]}
+system_data = None  # {"load", "cpu", "mem", "disks", "top_cpu", "top_mem", "apps"} (mausi_context.fetch_system)
 work_data = None   # claude-merge-board's /api/dash.json, or {"error": str}
 if not cfg.BOARD:  # the collector never fetches a board then: Tasks reads the overview instead of waiting
     work_data = {"error": "no board configured"}
@@ -839,40 +841,119 @@ def you_lines(detail=False, width=None):
     return lines
 
 
-def docker_lines(containers, detail=False):
+def die_with_parent():
+    """In a child before exec (Linux): SIGTERM it when the dashboard dies,
+    even killed, so a log follower is never left running on its own. (A
+    normal quit or restart stops them itself: exec keeps the process.)"""
+    try:
+        import ctypes
+        ctypes.CDLL("libc.so.6", use_errno=True).prctl(1, signal.SIGTERM)  # PR_SET_PDEATHSIG
+    except (OSError, AttributeError):
+        pass
+
+
+class LogStream:
+    """A pod's or container's logs, read in the background into a ring of
+    lines for the log view (l). stop() ends the command."""
+    MAX = 20000
+
+    def __init__(self, action, previous=False):
+        import collections
+        self.action, self.previous = action, previous
+        self.lines = collections.deque(maxlen=self.MAX)
+        self.total = 0  # lines read, also those the ring dropped
+        self.running = True
+        cmd = action["logs_prev"] if previous else action["logs"]
+        try:
+            self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                                         text=True, errors="replace", bufsize=1, start_new_session=True,
+                                         preexec_fn=die_with_parent)
+        except OSError as e:
+            self.proc, self.running = None, False
+            self.lines.append(f"couldn't start {cmd[0]}: {e}")
+            return
+        threading.Thread(target=self._read, daemon=True).start()
+
+    def _read(self):
+        for line in self.proc.stdout:
+            # kubectl --prefix: "[pod/<name>/<container>] " → "[<container>] "
+            self.lines.append(re.sub(r"^\[pod/[^/\]]+/", "[", line.rstrip("\n").replace("\r", "")).expandtabs(4))
+            self.total += 1
+        code = self.proc.wait()
+        self.lines.append(f"{DIM}── {'ended' if code == 0 else f'exited {code}'} ──{RESET}")
+        self.running = False
+
+    def stop(self):
+        if self.proc and self.proc.poll() is None:
+            try:
+                os.killpg(self.proc.pid, signal.SIGTERM)
+            except OSError:
+                pass
+
+
+def keep_trying(fn, popup):
+    """fn for a thread, its failure shown in the popup instead of lost."""
+    def run_it():
+        try:
+            fn()
+        except Exception as e:  # noqa: BLE001
+            popup[1] = f"couldn't load: {type(e).__name__}: {e}"
+            popup[3] = None
+    return run_it
+
+
+def human(n):
+    """Bytes as 812M / 5.3G."""
+    for unit in ("B", "K", "M", "G", "T"):
+        if abs(n) < 1024 or unit == "T":
+            return f"{n:.0f}{unit}" if unit in ("B", "K", "M") or n >= 100 else f"{n:.1f}{unit}"
+        n /= 1024
+
+
+def usage_color(frac):
+    return GREEN if frac < 0.7 else YELLOW if frac < 0.9 else RED
+
+
+def bar(frac, width=20):
+    frac = max(0.0, min(1.0, frac))
+    filled = round(frac * width)
+    return f"{usage_color(frac)}{'█' * filled}{DIM}{'░' * (width - filled)}{RESET}"
+
+
+def docker_lines(containers, detail=False, stats=None):
     if containers is None:
         return [(f"{BOLD}Docker{RESET} {RED}unavailable{RESET}", None)]
-    lines = [(f"{BOLD}Docker{RESET} {DIM}({len(containers)} running){RESET}", None)]
+    stats = stats or {}
+    total = sum(st["mem"] for st in stats.values())
+    name_width = min(50, max([34] + [len(c["Names"]) for c in containers]))
+    lines = [(f"{BOLD}Docker{RESET} {DIM}({len(containers)} running"
+              + (f" · {human(total)} memory" if total else "") + f"){RESET}", None)]
     for c in containers:
         ports = re.sub(r"0\.0\.0\.0:|\[::\]:", "", c.get("Ports", ""))
         ports = ", ".join(dict.fromkeys(p.strip() for p in ports.split(",") if p.strip()))
         port = host_port(c.get("Ports"))
         healthy = "unhealthy" not in c["Status"]
+        st = stats.get(c["Names"])
+        usage = f"{st['cpu']:>5.1f}% {human(st['mem']):>6}" if st else ""
         action = {"shell": ["docker", "exec", "-it", c["Names"], *SHELL_CMD], "name": c["Names"],
-                  "detail": (c["Names"], f"{c['Image']}\n\n{c['Status']}\n\n{ports or 'no ports'}")}
+                  "logs": ["docker", "logs", "--follow", "--tail=2000", c["Names"]],
+                  # its F-key label: the name without its compose project
+                  "label": re.sub("^" + re.escape(project.group(1)) + "[-_]", "", c["Names"]) if (
+                      project := re.search(r"com\.docker\.compose\.project=([^,]+)", c.get("Labels", ""))) else c["Names"],
+                  "detail": (c["Names"], f"{c['Image']}\n\n{c['Status']}\n\n{ports or 'no ports'}"
+                             + (f"\n\nCPU {st['cpu']}% · memory {human(st['mem'])} ({st['mem_pct']}%)" if st else ""))}
         if port:
             action["open"] = f"http://localhost:{port}"
         if detail:
-            lines.append((f"  {GREEN if healthy else RED}●{RESET} {BOLD}{c['Names']}{RESET}  {c['Status']}", action))
+            lines.append((f"  {GREEN if healthy else RED}●{RESET} {BOLD}{c['Names']}{RESET}  {c['Status']}"
+                          + (f"  {DIM}cpu{RESET} {st['cpu']}% {DIM}mem{RESET} {human(st['mem'])}" if st else ""), action))
             lines += sub(f"image {c['Image']} · id {c['ID']} · created {c.get('RunningFor', '')}")
             lines += sub(f"ports {ports or '—'}")
             if c.get("Networks"):
                 lines += sub(f"networks {c['Networks']}")
         else:
-            lines.append((f"  {GREEN if healthy else RED}●{RESET} {c['Names']:<34} {c['Status']:<20} "
-                          f"{DIM}{c['Image'][:34]}  {ports}{RESET}", action))
-    return lines
-
-
-def k3d_lines(clusters):
-    if not clusters:
-        return []
-    lines = [(f"{BOLD}k3d{RESET} {DIM}({len(clusters)} clusters){RESET}", None)]
-    for c in clusters:
-        nodes = c.get("nodes", [])
-        up = sum(1 for n in nodes if n.get("State", {}).get("Running"))
-        dot = f"{GREEN}●{RESET}" if up else f"{DIM}○{RESET}"
-        lines.append((f"  {dot} {c['name']:<28} {up}/{len(nodes)} nodes running", None))
+            lines.append((f"  {GREEN if healthy else RED}●{RESET} {c['Names']:<{name_width}} {c['Status']:<20} "
+                          f"{usage:<13} {DIM}{c['Image'][:34]}  {ports}{RESET}", action))
     return lines
 
 
@@ -901,58 +982,163 @@ def pod_state(pod):
     return f"{ready}/{len(statuses)}", status, restarts, healthy
 
 
-def kube_lines(kube, detail=False):
+def clusters_of(infra):
+    """The infra source's clusters; an older collector's single "kube" entry
+    (the current context only) as a one-cluster list."""
+    if "clusters" in infra:
+        return infra["clusters"]
+    kube = infra.get("kube")
     if not kube:
         return []
-    ctx = kube["ctx"]
-    if kube["pods"] is None:
-        return [(f"{BOLD}Kubernetes{RESET} {ctx} {RED}unreachable{RESET}", None)]
+    return [{"name": kube["ctx"], "kind": "context", "args": ["--context", kube["ctx"]], "running": True,
+             "current": True, "pods": kube["pods"], "nodes": kube["nodes"], "hosts": kube["hosts"]}]
 
-    node_bits = []
-    for n in kube["nodes"]:
-        ready = any(c["type"] == "Ready" and c["status"] == "True" for c in n["status"].get("conditions", []))
-        version = n["status"].get("nodeInfo", {}).get("kubeletVersion", "")
-        node_bits.append(f"{n['metadata']['name']} {GREEN + 'Ready' if ready else RED + 'NotReady'}{RESET}"
-                         f" {DIM}{version}{RESET}")
 
-    items = kube["pods"]
-    unhealthy = [p for p in items if not pod_state(p)[3]]
-    summary = f"{GREEN}all healthy{RESET}" if not unhealthy else f"{YELLOW}{len(unhealthy)} not ready{RESET}"
-    lines = [(f"{BOLD}Kubernetes{RESET} {ctx} {DIM}·{RESET} " + ", ".join(node_bits)
-              + f" {DIM}· {len(items)} pods{RESET} {summary}", None)]
+def cluster_label(c):
+    return f"{c['kind']} {c['name']}" if c["kind"] != "context" else c["name"]
 
-    system = [p for p in items if p["metadata"]["namespace"] == "kube-system"]
-    for pod in items:
-        ns, name = pod["metadata"]["namespace"], pod["metadata"]["name"]
-        ready, status, restarts, healthy = pod_state(pod)
-        if ns == "kube-system" and healthy and not detail:
+
+def kube_lines(infra, detail=False):
+    """Every local cluster mausi_context found: a block per running one (its
+    nodes and pods; Enter or s on its heading opens k9s on it), the stopped
+    ones in one line."""
+    clusters = clusters_of(infra)
+    if not clusters:
+        return []
+    up = [c for c in clusters if c.get("running")]
+    down = [c for c in clusters if not c.get("running")]
+    lines = [(f"{BOLD}Kubernetes{RESET} {DIM}({len(up)} of {len(clusters)} clusters running){RESET}", None)]
+    for c in up:
+        label = cluster_label(c)
+        star = f" {CYAN}★ current context{RESET}" if c.get("current") else ""
+        k9s = ["k9s", *c["args"], "--all-namespaces"] if c.get("args") and shutil.which("k9s") else None
+        action = {"name": f"k9s {c['name']}", "detail": (label, f"server {c.get('server') or '?'}\n\nkubectl "
+                  + " ".join(c.get("args") or []) + ("\n\nEnter or s: k9s on this cluster" if k9s else ""))}
+        if k9s:
+            action.update(k9s=k9s, shell=k9s)
+        if c.get("pods") is None:
+            lines.append((f"  {RED}●{RESET} {BOLD}{label}{RESET} {RED}unreachable{RESET}{star}", action))
             continue
-        # Deployment pods are <deployment>-<rs hash>-<pod hash>; the service
-        # usually shares the deployment's name.
-        app = re.sub(r"-[a-z0-9]{8,10}-[a-z0-9]{5}$", "", name)
-        host = kube["hosts"].get(f"{ns}/{app}")
-        action = {"shell": ["kubectl", "exec", "-it", "-n", ns, name, "--", *SHELL_CMD], "name": name,
-                  "detail": (f"{ns}/{name}", "\n".join(
-                      f"{c['name']}: {next(iter(c.get('state', {})), '?')}, ready={c.get('ready')}, "
-                      f"restarts={c.get('restartCount', 0)}\n{c.get('image', '')}" for c in pod_containers(pod)))}
-        if host:
-            action["open"] = f"http://{host}"
-        dot = f"{GREEN}●{RESET}" if healthy else f"{RED}●{RESET}"
-        restart_note = f" {YELLOW}↻{restarts}{RESET}" if restarts else ""
-        lines.append((f"  {dot} {ns + '/' if ns != 'default' else ''}{app:<28} {ready:<4} "
-                      f"{GREEN if healthy else RED}{status:<10}{RESET} {DIM}{pod_age(pod['metadata']['creationTimestamp']):>4}{RESET}"
-                      f"{restart_note}  {DIM}{host or ''}{RESET}", action))
-        if detail:
-            lines += sub(f"pod {name} · node {pod['spec'].get('nodeName', '?')} · ip {pod['status'].get('podIP', '—')}")
-            for c in pod_containers(pod):
-                state = next(iter(c.get("state", {})), "?")
-                reason = c.get("state", {}).get(state, {}).get("reason", "")
-                lines += sub(f"▸ {c['name']}: {state}{' (' + reason + ')' if reason else ''}"
-                             f"{' ready' if c.get('ready') else ' not ready'} · restarts {c.get('restartCount', 0)}"
-                             f" · {c.get('image', '')}", indent=8)
-    healthy_system = sum(1 for p in system if pod_state(p)[3])
-    if healthy_system and not detail:
-        lines.append((f"  {DIM}kube-system: {healthy_system} pods healthy{RESET}", None))
+        node_bits = []
+        for n in c["nodes"]:
+            ready = any(x["type"] == "Ready" and x["status"] == "True" for x in n["status"].get("conditions", []))
+            version = n["status"].get("nodeInfo", {}).get("kubeletVersion", "")
+            node_bits.append(f"{n['metadata']['name']} {GREEN + 'Ready' if ready else RED + 'NotReady'}{RESET}"
+                             f" {DIM}{version}{RESET}")
+        items = c["pods"]
+        unhealthy = [p for p in items if not pod_state(p)[3]]
+        summary = f"{GREEN}all healthy{RESET}" if not unhealthy else f"{YELLOW}{len(unhealthy)} not ready{RESET}"
+        lines.append((f"  {GREEN}●{RESET} {BOLD}{label}{RESET} {DIM}·{RESET} " + ", ".join(node_bits)
+                      + f" {DIM}· {len(items)} pods{RESET} {summary}{star}", action))
+        kubectl = ["kubectl", *(c.get("args") or [])]
+        system = [p for p in items if p["metadata"]["namespace"] == "kube-system"]
+        for pod in items:
+            ns, name = pod["metadata"]["namespace"], pod["metadata"]["name"]
+            ready, status, restarts, healthy = pod_state(pod)
+            if ns == "kube-system" and healthy and not detail:
+                continue
+            # Deployment pods are <deployment>-<rs hash>-<pod hash>; the service
+            # usually shares the deployment's name.
+            app = re.sub(r"-[a-z0-9]{8,10}-[a-z0-9]{5}$", "", name)
+            host = c["hosts"].get(f"{ns}/{app}")
+            several = len(pod["spec"].get("containers", [])) + len(pod["spec"].get("initContainers", [])) > 1
+            logs = [*kubectl, "logs", "-n", ns, name, "--all-containers", *(["--prefix"] if several else []), "--tail=2000"]
+            action = {"shell": [*kubectl, "exec", "-it", "-n", ns, name, "--", *SHELL_CMD], "name": name,
+                      "logs": [*logs, "--follow"], "logs_prev": [*logs, "--previous"], "label": app,
+                      "describe": [*kubectl, "describe", "pod", "-n", ns, name],
+                      "detail": (f"{ns}/{name}", "\n".join(
+                          f"{x['name']}: {next(iter(x.get('state', {})), '?')}, ready={x.get('ready')}, "
+                          f"restarts={x.get('restartCount', 0)}\n{x.get('image', '')}" for x in pod_containers(pod)))}
+            if host:
+                action["open"] = f"http://{host}"
+            dot = f"{GREEN}●{RESET}" if healthy else f"{RED}●{RESET}"
+            restart_note = f" {YELLOW}↻{restarts}{RESET}" if restarts else ""
+            lines.append((f"    {dot} {ns + '/' if ns != 'default' else ''}{app:<28} {ready:<4} "
+                          f"{GREEN if healthy else RED}{status:<10}{RESET} {DIM}{pod_age(pod['metadata']['creationTimestamp']):>4}{RESET}"
+                          f"{restart_note}  {DIM}{host or ''}{RESET}", action))
+            if detail:
+                lines += sub(f"pod {name} · node {pod['spec'].get('nodeName', '?')} · ip {pod['status'].get('podIP', '—')}", indent=8)
+                for x in pod_containers(pod):
+                    state = next(iter(x.get("state", {})), "?")
+                    reason = x.get("state", {}).get(state, {}).get("reason", "")
+                    lines += sub(f"▸ {x['name']}: {state}{' (' + reason + ')' if reason else ''}"
+                                 f"{' ready' if x.get('ready') else ' not ready'} · restarts {x.get('restartCount', 0)}"
+                                 f" · {x.get('image', '')}", indent=10)
+        healthy_system = sum(1 for p in system if pod_state(p)[3])
+        if healthy_system and not detail:
+            lines.append((f"    {DIM}kube-system: {healthy_system} pods healthy{RESET}", None))
+    if down:
+        def what(c):
+            nodes = f" {c['nodes_up']}/{c['nodes_total']}" if "nodes_total" in c else ""
+            return cluster_label(c) + nodes + (" ★" if c.get("current") else "")
+        lines.append((f"  {DIM}○ stopped or unreachable: {', '.join(what(c) for c in down)}{RESET}", None))
+        if any(c.get("current") for c in down):
+            lines.append((f"    {YELLOW}the current context is down: plain kubectl and k9s see nothing{RESET}", None))
+    return lines
+
+
+# --- the System view: load, memory, disks, the busiest processes ------------
+
+def system_lines(detail=False):
+    sysd = system_data
+    if sysd is None:
+        return [(f"{BOLD}System{RESET}", None)] + LOADING
+    mem = sysd["mem"]
+    used = mem["total"] - mem["available"]
+    up = sysd["uptime"]
+    lines = [(f"{BOLD}System{RESET} {DIM}· up {up // 86400}d {up % 86400 // 3600}h · {sysd['procs']} processes{RESET}", None)]
+    cpu = sysd.get("cpu")
+    load = sysd["load"]
+    cpus = sysd.get("cpus") or 1
+    lines.append((f"  CPU    {bar((cpu or 0) / 100)} {(cpu or 0):5.1f}%  {DIM}load {load[0]:.2f} {load[1]:.2f} {load[2]:.2f}"
+                  f" on {cpus} cores{RESET}", None))
+    lines.append((f"  Memory {bar(used / mem['total'])} {human(used):>6} of {human(mem['total'])}"
+                  f"  {DIM}{human(mem['available'])} available{RESET}", None))
+    if mem["swap_total"]:
+        lines.append((f"  Swap   {bar(mem['swap_used'] / mem['swap_total'])} {human(mem['swap_used']):>6} of {human(mem['swap_total'])}", None))
+    for d in sysd["disks"]:
+        frac = d["used"] / d["total"]
+        action = {"detail": (d["mount"], f"{d['device']} ({d['fs']})\n\n{human(d['used'])} used, {human(d['free'])} free of {human(d['total'])}"),
+                  "name": d["mount"]}
+        lines.append((f"  {d['mount'][:6]:<6} {bar(frac)} {human(d['used']):>6} of {human(d['total'])}"
+                      f"  {usage_color(frac) if frac >= 0.9 else DIM}{human(d['free'])} free{RESET}", action))
+    return lines
+
+
+def proc_line(p, width=None):
+    me = p["uid"] == os.getuid()
+    cpu = p.get("cpu")
+    cpu_text = f"{cpu:5.1f}%" if cpu is not None else "    —"
+    color = RED if (cpu or 0) >= 100 else YELLOW if (cpu or 0) >= 30 else ""
+    cmd = re.sub(r"\s+", " ", p["cmd"]) or f"[{p['name']}]"  # a prompt argument can hold newlines
+    action = {"name": p["name"], "pid": p["pid"],
+              "detail": (f"{p['name']} (pid {p['pid']})",
+                         f"{cmd}\n\nCPU {cpu_text.strip()} · memory {human(p['rss'])} · parent {p['ppid']}"
+                         + ("" if me else f" · user id {p['uid']}"))}
+    return (f"  {p['pid']:>7} {color}{cpu_text}{RESET} {human(p['rss']):>6}  {BOLD}{p['name'][:16]:<16}{RESET}"
+            f" {DIM}{cmd}{RESET}", action)
+
+
+def procs_lines(key, title, detail=False):
+    sysd = system_data
+    if sysd is None:
+        return [(f"{BOLD}{title}{RESET}", None)] + LOADING
+    procs = sysd[key][:None if detail else 10]
+    return [(f"{BOLD}{title}{RESET} {DIM}(pid · cpu · memory · name · command){RESET}", None)] + [proc_line(p) for p in procs]
+
+
+def apps_lines(detail=False):
+    """Processes summed by name: every chromium or java together."""
+    sysd = system_data
+    if sysd is None:
+        return [(f"{BOLD}Memory by program{RESET}", None)] + LOADING
+    total = sysd["mem"]["total"]
+    lines = [(f"{BOLD}Memory by program{RESET} {DIM}(memory · cpu · processes){RESET}", None)]
+    for a in sysd["apps"][:None if detail else 10]:
+        frac = a["rss"] / total
+        lines.append((f"  {bar(frac * 4, 10)} {human(a['rss']):>6} {a['cpu']:5.1f}% {a['count']:>4}×  {BOLD}{a['name']}{RESET}",
+                      {"name": a["name"], "detail": (a["name"], f"{a['count']} processes\n\nmemory {human(a['rss'])}"
+                                                     f" ({100 * frac:.1f}% of RAM)\n\nCPU {a['cpu']}%")}))
     return lines
 
 
@@ -1150,7 +1336,7 @@ def file_text(path, limit=256 << 10):
 def copy_popup(popup):
     """c in the details popup: a task's whole TASK.md, a task file's contents
     (its path if binary), else the text shown."""
-    title, text, action = popup
+    title, text, action = popup[:3]  # a 4th: a pod's describe still loading
     task = store().find(task_ref(action)) if action.get("task") else None
     if action.get("file"):
         body, is_text = file_text(action["file"], 16 << 20)
@@ -2728,8 +2914,16 @@ def _section_lines(name, rows, detail=False, width=None, history=False):
         if infra is None:
             return [(f"{BOLD}{'Docker' if name == 'docker' else 'Kubernetes'}{RESET}", None)] + LOADING
         if name == "docker":
-            return docker_lines(infra["docker"], detail)
-        return k3d_lines(infra["k3d"]) + kube_lines(infra["kube"], detail)
+            return docker_lines(infra["docker"], detail, infra.get("stats"))
+        return kube_lines(infra, detail)
+    if name == "system":
+        return system_lines(detail)
+    if name == "top_cpu":
+        return procs_lines("top_cpu", "Busiest processes (CPU)", detail)
+    if name == "top_mem":
+        return procs_lines("top_mem", "Biggest processes (memory)", detail)
+    if name == "apps":
+        return apps_lines(detail)
     if work is None:
         return [] if name == "pinned" else [(f"{BOLD}{name.capitalize()}{RESET}", None)] + LOADING
     if name == "prs":
@@ -2750,7 +2944,10 @@ def _section_lines(name, rows, detail=False, width=None, history=False):
 
 
 VIEW_SECTIONS = {"Now": ("you", "today", "standup", "needs", "reminders", "sessions", "projects", "pinned", "tasks", "docker", "kube"),
-                 "Work": ("slack", "notifications", "mail", "notes", "prs", "boards", "jira", "jira_created", "recent")}
+                 "Work": ("slack", "notifications", "mail", "notes", "prs", "boards", "jira", "jira_created", "recent"),
+                 # the System view (v from the task view): its two columns
+                 "System": ("system", "top_cpu", "apps", "top_mem"),
+                 "Containers": ("docker", "kube")}
 # Sections whose source isn't set up are left out: the board (PRs, Jira), the
 # calendar and mail commands, and the notification log (Linux capture).
 _SOURCE = {"today": bool(cfg.get("commands", "calendar")), "mail": bool(cfg.get("commands", "mail")),
@@ -2760,9 +2957,11 @@ _SOURCE = {"today": bool(cfg.get("commands", "calendar")), "mail": bool(cfg.get(
            "standup": bool(cfg.get("standup", "enabled")) and cfg.BOARD,
            "slack": os.path.exists(NOTIFICATIONS) or bool(cfg.get("notifications", "capture")),
            "notifications": os.path.exists(NOTIFICATIONS) or bool(cfg.get("notifications", "capture")),
-           "docker": bool(shutil.which("docker")), "kube": bool(shutil.which("kubectl") or shutil.which("k3d"))}
+           "docker": bool(shutil.which("docker")), "kube": bool(shutil.which("kubectl") or shutil.which("k3d")),
+           "system": os.path.exists("/proc/meminfo"), "top_cpu": os.path.exists("/proc/meminfo"),
+           "top_mem": os.path.exists("/proc/meminfo"), "apps": os.path.exists("/proc/meminfo")}
 VIEW_SECTIONS = {view: tuple(n for n in names if _SOURCE.get(n, True)) for view, names in VIEW_SECTIONS.items()}
-SECTION_TITLES = {"you": "You", "today": "Today", "standup": "Standup", "needs": "Needs you", "reminders": "Reminders", "projects": "Projects", "sessions": "Sessions", "docker": "Docker", "kube": "Kubernetes",
+SECTION_TITLES = {"you": "You", "today": "Today", "standup": "Standup", "needs": "Needs you", "reminders": "Reminders", "projects": "Projects", "sessions": "Sessions", "docker": "Docker", "kube": "Kubernetes", "system": "System", "top_cpu": "Busiest processes", "top_mem": "Biggest processes", "apps": "Memory by program",
                   "notifications": "Notifications", "slack": "Slack", "mail": "Mail", "notes": "Notes", "prs": "PRs", "boards": "Boards", "jira": "Jira: assigned to me", "jira_created": "Jira: created by me", "recent": "Recently closed", "tasks": "Tasks",
                   "pinned": "Now (pinned tasks)"}
 
@@ -2877,11 +3076,21 @@ class Ui:
         # the first body line shown.
         # Index 2 is the zoomed section's full-screen view; 3 and 4 are the
         # task view's list and the selected task's details.
-        self.selected = [0, 0, 0, 0, 0]
-        self.offset = [0, 0, 0, 0, 0]
-        self.lines = [[], [], [], [], []]
+        self.selected = [0, 0, 0, 0, 0, 0, 0]
+        self.offset = [0, 0, 0, 0, 0, 0, 0]
+        self.lines = [[], [], [], [], [], [], []]
         self.tasks = view == "tasks"  # the task view (v) instead of Now | Work
         self.tview = 3  # its focused column
+        # The System view (v again; 5 and 6 are its columns): the machine,
+        # its processes, docker and every local Kubernetes cluster.
+        self.system = view == "system"
+        self.sview = 5
+        # Log views (l on a pod or container), each on its own function key
+        # F4… in opening order: {"stream": LogStream, "top": first raw line
+        # shown, None = follow the end, "wrap": bool}. logview: the one on
+        # screen (None: another view is); the rest keep streaming.
+        self.logviews = []
+        self.logview = None
         self.task_title = None  # the selected task, kept selected when the list reorders
         self.pick = None  # a: {"what", "done": fn(task action) -> message, "back": (tasks, tview, zoom)} while picking a task
         self.popup = None  # [title, text, action] while the detail box is open
@@ -2912,7 +3121,7 @@ class Ui:
         return rows[self.selected[v]]
 
     def current(self):
-        return 2 if self.zoom else self.tview if self.tasks else self.view
+        return 2 if self.zoom else self.tview if self.tasks else self.sview if self.system else self.view
 
     def move(self, delta):
         v = self.current()
@@ -2924,6 +3133,8 @@ class Ui:
         if not self.zoom and self.split:
             if self.tasks:
                 self.tview = 3 if column <= self.split else 4
+            elif self.system:
+                self.sview = 5 if column <= self.split else 6
             else:
                 self.view = 0 if column <= self.split else 1
         self.move(delta)
@@ -2935,13 +3146,15 @@ class Ui:
             return
         if self.tasks:
             self.tview = 4 if self.tview == 3 else 3
+        elif self.system:
+            self.sview = 6 if self.sview == 5 else 5
         else:
             self.view = (self.view + delta) % len(VIEWS)
 
     def start_pick(self, what, done):
         """a: show the task list to choose where the item goes."""
-        self.pick = {"what": what, "done": done, "back": (self.tasks, self.tview, self.zoom)}
-        self.tasks, self.tview, self.zoom = True, 3, None
+        self.pick = {"what": what, "done": done, "back": (self.tasks, self.tview, self.zoom, self.system)}
+        self.tasks, self.tview, self.zoom, self.system = True, 3, None, False
         self.search = ""
 
     def search_key(self):
@@ -2959,14 +3172,24 @@ class Ui:
         self.searches[self.search_key()] = text
 
     def end_pick(self, message=None):
-        self.tasks, self.tview, self.zoom = self.pick["back"]  # back where a was pressed
+        self.tasks, self.tview, self.zoom, self.system = self.pick["back"]  # back where a was pressed
         self.pick = None
         if message:
             self.say(message, 5)
 
+    def show_view(self, which):
+        """F1/F2/F3: Now | Work, Tasks or System, from anywhere (a zoom closes)."""
+        if self.pick:
+            return
+        self.logview = None  # it keeps streaming on its F-key
+        self.zoom, self.preview_focus = None, False
+        self.tasks, self.system = which == "tasks", which == "system"
+        self.search = ""
+
     def toggle_tasks(self):
+        """v: Now | Work → Tasks → System → Now | Work."""
         if not self.zoom:
-            self.tasks = not self.tasks
+            self.tasks, self.system = (True, False) if not (self.tasks or self.system) else (False, self.tasks)
             self.search = ""  # the view just opened starts unfiltered
 
     def action(self):
@@ -3031,8 +3254,12 @@ class Ui:
         self.keep = self.action() if self.zoom else None
         self.search = ""
 
-    def open_popup(self):
-        action = self.action()
+    def open_popup_for(self, action):
+        """The details popup of a given row (d in the log view: its describe)."""
+        self.open_popup(action)
+
+    def open_popup(self, action=None):
+        action = action or self.action()
         if action and action.get("file"):  # a task's file: its text
             self.popup = [action["file"].replace(HOME, "~", 1), file_text(action["file"])[0], action]
             self.popup_scroll = 0
@@ -3040,10 +3267,121 @@ class Ui:
             title, text = action["detail"]
             self.popup = [title, text, action]
             self.popup_scroll = 0
+            if action.get("describe"):  # a pod: kubectl describe, fetched now
+                popup = self.popup
+                popup[1] = f"{text}\n\nloading kubectl describe…"
+                popup.append("loading")
+
+                def describe():
+                    r = subprocess.run(action["describe"], capture_output=True, text=True, timeout=15)
+                    popup[1] = r.stdout.rstrip() or f"kubectl describe failed: {r.stderr.strip()}"
+                    popup[3] = None
+                threading.Thread(target=keep_trying(describe, popup), daemon=True).start()
             if action.get("issue"):
                 fetch_issue_async(action["issue"], force=True)
             elif action.get("pr"):
                 fetch_detail_async(pr_path(action["pr"]), force=True)
+
+    def open_logs(self, action, previous=False, replace=None):
+        """l: a log view on the next free F-key (F4…), or the one already open
+        for that pod or container (started again if its logs had ended);
+        replace: the view whose stream this one takes over (p)."""
+        self.popup = None
+        view = replace or next((lv for lv in self.logviews if lv["stream"].action.get("logs") == action.get("logs")
+                                and lv["stream"].previous == previous), None)
+        if view and view is not replace and view["stream"].running:
+            self.logview = view
+            return
+        if view:
+            view["stream"].stop()
+            view.update(stream=LogStream(action, previous), top=None)
+        else:
+            if len(self.logviews) == len(LOG_FKEYS):  # all keys taken: the oldest goes
+                self.logviews.pop(0)["stream"].stop()
+            view = {"stream": LogStream(action, previous), "top": None, "wrap": True}
+            self.logviews.append(view)
+        self.logview = view
+
+    def close_logs(self):
+        """x: stop the log view on screen and free its key."""
+        if self.logview:
+            self.logview["stream"].stop()
+            self.logviews.remove(self.logview)
+            self.logview = None
+
+    def show_logs(self, key):
+        """F4…: the log view on that key."""
+        i = LOG_FKEYS.index(key)
+        if i < len(self.logviews):
+            self.logview, self.popup = self.logviews[i], None
+        else:
+            self.say("no log view on that key: l on a pod or container opens one", 3)
+
+    def fkey_tabs(self):
+        """The header's function-key list, with the log views."""
+        on = self.logview
+        main = [("F1", "Now | Work", not (on or self.tasks or self.system)), ("F2", "Tasks", not on and self.tasks),
+                ("F3", "System", not on and self.system)]
+        logs = [(LOG_FKEYS[i].upper(), ("◂ " if lv["stream"].previous else "")
+                 + lv["stream"].action.get("label", lv["stream"].action["name"])[:24]
+                 + ("" if lv["stream"].running else " ✓"), lv is on) for i, lv in enumerate(self.logviews)]
+        return "  ".join(f"{BOLD}{CYAN}{k} {name}{RESET}" if active else f"{DIM}{k}{RESET} {name}"
+                         for k, name, active in main + logs)
+
+    def logview_status(self):
+        lv = self.logview
+        st = lv["stream"]
+        state = (f"{GREEN}● live{RESET}" if st.running else f"{DIM}ended{RESET}")
+        where = f"{CYAN}following{RESET}" if lv["top"] is None else f"{YELLOW}paused{RESET} {DIM}(G follow){RESET}"
+        tabs = (f"{BOLD}{CYAN}[Logs]{RESET} {BOLD}{st.action['name']}{RESET}{' (previous run)' if st.previous else ''}"
+                f"  {state} · {where} {DIM}· {st.total} lines{RESET}")
+        keys = ("Esc/q back (keeps streaming) · x close · ↑↓/jk scroll · space/b page · g top · G follow · w wrap"
+                + (" · p previous logs" if st.action.get("logs_prev") and not st.previous else " · p current logs" if st.previous else "")
+                + (" · d describe" if st.action.get("describe") else "") + (" · s shell" if st.action.get("shell") else "")
+                + " · t in a kitty tab")
+        return tabs, keys
+
+    def logview_lines(self, width, height):
+        """The log lines on screen: following, the last ones that fit; else
+        from lv["top"] down. Long lines wrap (w: or are cut)."""
+        lv = self.logview
+        raw = list(lv["stream"].lines)
+
+        def rows_of(line):
+            if not lv["wrap"] or visible_len(line) <= width:
+                return [fit(line, width)]
+            plain = ANSI.sub("", line)
+            return [fit(plain[i:i + width], width) for i in range(0, len(plain), width)]
+        out = []
+        if lv["top"] is None:
+            i = len(raw) - 1
+            while i >= 0 and len(out) < height:
+                out = rows_of(raw[i]) + out
+                i -= 1
+            out = out[-height:]
+        else:
+            lv["top"] = max(0, min(lv["top"], max(0, len(raw) - 1)))
+            i = lv["top"]
+            while i < len(raw) and len(out) < height:
+                out += rows_of(raw[i])
+                i += 1
+            out = out[:height]
+        return out + [" " * width] * (height - len(out))
+
+    def scroll_logs(self, delta, height=20):
+        lv = self.logview
+        n = len(lv["stream"].lines)
+        top = max(0, n - height) if lv["top"] is None else lv["top"]
+        top = max(0, top + delta)
+        lv["top"] = None if delta > 0 and top >= n - height else top
+
+    def launch_logs(self, action, previous=False):
+        """A kitty tab following a pod's or container's logs (kept open when
+        they end); previous: the last crashed run of a pod's containers."""
+        cmd = action["logs_prev"] if previous else action["logs"]
+        subprocess.run(["kitty", "@", "launch", "--type=tab", "--hold", "--tab-title",
+                        f"{'prev ' if previous else ''}logs {action['name']}", *cmd], capture_output=True)
+        return f"{'previous ' if previous else ''}logs of {action['name']} in a new tab"
 
     def show_help(self):
         self.popup = ["Keys", HELP, {}]
@@ -3106,7 +3444,7 @@ class Ui:
 
     def popup_box(self, width, height):
         """The detail box as (row, col, lines) to draw over the body."""
-        title, text, action = self.popup
+        title, text, action = self.popup[:3]
         if action.get("issue"):
             text = issue_text(action["issue"], action["detail"][1])
         elif action.get("pr"):
@@ -3122,6 +3460,8 @@ class Ui:
         rows = wrapped[self.popup_scroll:self.popup_scroll + room]
         scrolls = len(wrapped) > room
         footer = (("Enter open · " if action.get("open") else "") + ("j/k ↑↓ scroll · " if scrolls else "")
+                  + ("l logs · " if action.get("logs") else "") + ("p previous logs · " if action.get("logs_prev") else "")
+                  + ("s shell · " if action.get("shell") else "")
                   + ("c copy TASK.md · " if action.get("task") else "c copy file · " if action.get("file")
                      else "c copy · " if action else "") + "Esc/Space close")
         if scrolls:
@@ -3203,20 +3543,29 @@ class Ui:
                 self.keep = None
         elif self.tasks:
             self.draw_tasks_lines(rows, width if not two else (width - 3) // 2)
+        elif self.system:
+            self.lines[5:7] = [view_lines(name, rows) for name in SYSTEM_VIEWS]
         else:
             self.lines[:2] = [view_lines(name, rows) for name in VIEWS]
         return two
 
     def status(self, two):
         """The header's view tabs and its key line (or the flashed message)."""
-        if self.pick:
+        if self.logview:
+            tabs, keys = self.logview_status()
+        elif self.pick:
             tabs = f"{BOLD}{YELLOW}Attach {self.pick['what'][:60]} to which task?{RESET}"
             keys = "? keys · ↑↓/jk choose a task · / search · Enter attach · Enter on Unsorted = no task · Esc cancel"
         elif self.tasks and not self.zoom:
-            tabs = f"{BOLD}{CYAN}[Tasks]{RESET} {DIM}v system view{RESET}"
+            tabs = f"{BOLD}{CYAN}[Tasks]{RESET} {DIM}v/F3 system view · F1 Now | Work{RESET}"
             keys = ("? keys · " + ("Tab/←→ column" if two else "Tab list/details")
                     + " · / search · ↑↓/jk move · Enter open · Space details · c chat · w worktree · d done · p pin · e edit"
                     " · t new task · a attach to a task · n note to task (empty Enter pastes) · y verified · s shell in the task folder · v system view · r refresh · q quit")
+        elif self.system and not self.zoom:
+            tabs = f"{BOLD}{CYAN}[System]{RESET} {DIM}v/F1 back to Now | Work · F2 tasks{RESET}"
+            keys = ("? keys · " + ("Tab/←→ column" if two else "Tab processes/containers")
+                    + " · ↑↓/jk move · z zoom (every process, pod detail) · Space details"
+                    " · Enter on a cluster: k9s · Enter on a pod or container: its URL · l logs · Space describe · s shell (k9s on a cluster) · v/F1 back · r refresh · q quit")
         elif self.zoom:
             tabs = f"{BOLD}{CYAN}[{SECTION_TITLES[self.zoom]}]{RESET} {DIM}full screen{RESET}"
             if self.query():
@@ -3226,7 +3575,7 @@ class Ui:
                     " · c chat · t new task · a attach · o open mail · n note · b snippet · e edit · s shell · w worktree · r refresh")
         else:
             tabs = "  ".join(f"{BOLD}{CYAN}[{name}]{RESET}" if i == self.view else f"{DIM}{name}{RESET}"
-                             for i, name in enumerate(VIEWS)) + f"  {DIM}v tasks{RESET}" + (
+                             for i, name in enumerate(VIEWS)) + f"  {DIM}v/F2 tasks · F3 system{RESET}" + (
                                  f"  {DIM}· {VERSION}{RESET}" if VERSION else "")
             keys = "? keys · " + ("Tab/←→ column" if two else "Tab view") + (
                 " · ↑↓/jk move · Enter open/copy · z zoom · Space details · d done · u undo · p pin · +/- move"
@@ -3253,12 +3602,14 @@ class Ui:
         header = [
             clip(f"{BOLD}mausi{RESET} {DIM}{time.strftime('%H:%M:%S')}{RESET}  {tabs}", width),
             clip(keyline, width),
-            "",
+            clip(" " + self.fkey_tabs(), width) if self.logviews else "",
         ]
         body_height = max(1, height - len(header) - 1)
 
         preview = ""
-        if self.zoom == "mail" and MAIL_VIEWER and body_height >= 12:
+        if self.logview:
+            body = self.logview_lines(width, body_height)
+        elif self.zoom == "mail" and MAIL_VIEWER and body_height >= 12:
             # The list on top, the selected mail below (Enter: in a box).
             list_height = body_height // 2
             rows = body_height - list_height - 1
@@ -3290,6 +3641,15 @@ class Ui:
             body = [f"{l}{DIM} │ {RESET}{r}" for l, r in zip(left, right)]
         elif self.tasks:
             body = self.column(self.tview, width, body_height, True)
+        elif self.system and two:
+            left_width = (width - 3) // 2
+            right_width = width - 3 - left_width
+            self.split = left_width + 1
+            left = self.column(5, left_width, body_height, self.sview == 5)
+            right = self.column(6, right_width, body_height, self.sview == 6)
+            body = [f"{l}{DIM} │ {RESET}{r}" for l, r in zip(left, right)]
+        elif self.system:
+            body = self.column(self.sview, width, body_height, True)
         elif two:
             left_width = (width - 3) // 2
             right_width = width - 3 - left_width
@@ -3657,6 +4017,9 @@ def perform(action, verb="open"):
         task_var = ["--var", f"claude_task={task_name}"] if task_name else []
         subprocess.run(["kitty", "@", "launch", "--type=tab", "--tab-title", f"💬 {name}", "--cwd", cwd,
                         "--var", f"claude_title={name}", *task_var, "claude", prompt], capture_output=True)
+    elif verb == "open" and action.get("k9s"):
+        subprocess.run(["kitty", "@", "launch", "--type=tab", "--tab-title", action["name"], *action["k9s"]],
+                       capture_output=True)
     elif verb == "shell" and action.get("shell"):
         subprocess.run(["kitty", "@", "launch", "--type=tab", "--tab-title", f"sh {action['name']}",
                         *action["shell"]], capture_output=True)
@@ -3664,7 +4027,13 @@ def perform(action, verb="open"):
 
 KEYS = {"\033[A": "up", "\033OA": "up", "\033[B": "down", "\033OB": "down",
         "\033[C": "right", "\033OC": "right", "\033[D": "left", "\033OD": "left",
-        "\033[Z": "backtab", "\033[5~": "pgup", "\033[6~": "pgdn"}
+        "\033[Z": "backtab", "\033[5~": "pgup", "\033[6~": "pgdn",
+        # F1-F3 (xterm/kitty send ESC O P…; others ESC [ 11~…): straight to a view
+        "\033OP": "f1", "\033[11~": "f1", "\033OQ": "f2", "\033[12~": "f2", "\033OR": "f3", "\033[13~": "f3",
+        # F4-F12: the log views (l), one key each, in the order they were opened
+        "\033OS": "f4", "\033[14~": "f4", "\033[15~": "f5", "\033[17~": "f6", "\033[18~": "f7",
+        "\033[19~": "f8", "\033[20~": "f9", "\033[21~": "f10", "\033[23~": "f11", "\033[24~": "f12"}
+LOG_FKEYS = ("f4", "f5", "f6", "f7", "f8", "f9", "f10", "f11", "f12")
 
 
 HELP = """Keys work with or without Shift, except D and L.
@@ -3672,7 +4041,17 @@ HELP = """Keys work with or without Shift, except D and L.
 Moving around
   ↑↓ / j k        move (mouse wheel too) · PgUp/PgDn ten rows
   Tab ←→ / h l    switch column
-  v               system view (Now | Work) ⇄ task view
+  v               cycle the views: Now | Work → Tasks → System (CPU, memory, disks,
+                  the busiest processes, docker and every local Kubernetes cluster);
+                  in System, Enter or s on a cluster opens k9s on it
+  F1 / F2 / F3    straight to Now | Work / Tasks / System, from any view or zoom
+  l on a pod or container   its log view, full screen and following, on the next free
+                  key F4…F12 (the header lists them). Esc/q back (it keeps streaming;
+                  its F-key brings it back) · x close · j/k scroll (pauses) · G follow
+                  · w wrap · p previous run · d describe · s shell · t in a kitty tab
+                  (elsewhere l switches column)
+  Space on a pod  kubectl describe (status, conditions, events); in it: l logs,
+                  p previous logs (the last crash), s shell, Enter its URL
   z               zoom the section full screen (z/Esc/q goes back)
                   zoomed Mail: Tab into the preview below (j/k space b scroll it, Tab back)
   1-9, 0          go to kitty tab 1–10 · g tab picker
@@ -3851,7 +4230,7 @@ def restart_check(state):
 
 def restart(ui):
     """exec this script again, in the view that's open."""
-    view = "tasks" if ui.tasks else VIEWS[ui.view].lower()
+    view = "tasks" if ui.tasks else "system" if ui.system else VIEWS[ui.view].lower()
     args, skip = [], False
     for a in sys.argv[1:]:  # everything but an earlier --view <name>
         if skip or a == "--view":
@@ -3865,7 +4244,7 @@ def start_view():
     """--view work/tasks: the view to start in."""
     if "--view" in sys.argv[1:-1]:
         name = sys.argv[sys.argv.index("--view") + 1].capitalize()
-        return "tasks" if name == "Tasks" else VIEWS.index(name) if name in VIEWS else 0
+        return name.lower() if name in ("Tasks", "System") else VIEWS.index(name) if name in VIEWS else 0
     return 0
 
 
@@ -3886,7 +4265,7 @@ class Wake:
 
 def on_context(name, entry):
     """A source has new data: hand it to the section globals the views read."""
-    global work_data, infra_data, mail, reminders, projects_data, meetings, meetings_tomorrow
+    global work_data, infra_data, system_data, mail, reminders, projects_data, meetings, meetings_tomorrow
     data, error = entry.get("data"), entry.get("error")
     with lock:
         # An error shows as before, in place of the section; the collector
@@ -3895,6 +4274,8 @@ def on_context(name, entry):
             work_data = {"error": error} if error or data is None else data
         elif name == "infra":
             infra_data = data
+        elif name == "system":
+            system_data = data
         elif name == "mail":
             mail = {"unread": [], "error": error} if error or data is None else dict(data, error=None)
         elif name == "projects":
@@ -3965,6 +4346,8 @@ def main():
             loading = ((pa.get("issue") and issue_data(pa["issue"]) is None)
                        or (pa.get("pr") and detail_data(pr_path(pa["pr"])) is None))
             loading = loading or bool(_preview["busy"]) or bool(mail_search and mail_search["busy"])
+            loading = loading or bool(ui.popup and len(ui.popup) > 3 and ui.popup[3])  # a pod's describe
+            loading = loading or bool(ui.logview and ui.logview["stream"].running)  # new log lines
             ready, _, _ = select.select([sys.stdin], [], [], 0.3 if loading else SESSION_REFRESH)
             if not ready:
                 continue
@@ -3990,6 +4373,8 @@ def main():
     except KeyboardInterrupt:
         pass
     finally:
+        for lv in ui.logviews:  # quit or restart: no log follower outlives the dashboard
+            lv["stream"].stop()
         termios.tcsetattr(fd, termios.TCSADRAIN, saved)
         sys.stdout.write("\033[?1006l\033[?1000l\033[?25h\033[H\033[2J")
         sys.stdout.flush()
@@ -4109,8 +4494,44 @@ def _process_key(ui, key, wakes):
                 ui.say(message, 3)
         elif key in ("c", "C"):
             ui.say(copy_popup(ui.popup), 3)
+        elif key in ("l", "L") and ui.popup[2].get("logs"):
+            ui.open_logs(ui.popup[2])
+        elif key in ("p", "P") and ui.popup[2].get("logs_prev"):
+            ui.open_logs(ui.popup[2], previous=True)
+        elif key in ("s", "S") and ui.popup[2].get("shell"):
+            perform(ui.popup[2], "shell")
+            ui.popup = None
         elif key in ("\033", " ", "q", "v", "?"):
             ui.popup = None
+        return False
+    if key in LOG_FKEYS and not (ui.prompt or ui.confirm or ui.mailbox):
+        ui.show_logs(key)
+        return False
+    if ui.logview and key not in ("f1", "f2", "f3", "?"):
+        lv = ui.logview
+        action = lv["stream"].action
+        page = max(1, shutil.get_terminal_size().lines - 6)
+        steps = {"j": 1, "down": 1, "k": -1, "up": -1, " ": page, "pgdn": page, "b": -page, "pgup": -page}
+        if key in steps:
+            ui.scroll_logs(steps[key], page)
+        elif key == "g":
+            lv["top"] = 0
+        elif key in ("G", "F", "end"):
+            lv["top"] = None
+        elif key in ("w", "W"):
+            lv["wrap"] = not lv["wrap"]
+        elif key in ("p", "P") and action.get("logs_prev"):
+            ui.open_logs(action, previous=not lv["stream"].previous, replace=lv)
+        elif key in ("d", "D") and action.get("describe"):
+            ui.open_popup_for(action)
+        elif key in ("s", "S") and action.get("shell"):
+            perform(action, "shell")
+        elif key in ("t", "T"):
+            ui.say(ui.launch_logs(action, lv["stream"].previous), 3)
+        elif key in ("x", "X"):
+            ui.close_logs()
+        elif key in ("\033", "q", "Q", "l", "L"):
+            ui.logview = None  # back; it keeps streaming on its F-key
         return False
     key = key.lower() if key not in CASED_KEYS else key
     if ui.zoom == "mail" and ui.preview_focus:  # in the preview: scroll it; Enter, d, o… still act on the mail
@@ -4225,10 +4646,14 @@ def handle(ui, key, wakes):
             return ""
         ui.prompt = {"label": f"Note for “{title[:40]}” (empty Enter = paste clipboard):", "text": "",
                      "done": save_note, "empty_ok": True}
+    elif key in ("f1", "f2", "f3"):
+        ui.show_view({"f1": "main", "f2": "tasks", "f3": "system"}[key])
     elif key == "v":
         ui.toggle_tasks()
     elif key == "?":
         ui.show_help()
+    elif key == "l" and (ui.action() or {}).get("logs"):
+        ui.open_logs(ui.action())  # a pod or container: its log view (Tab/→ still switch columns)
     elif key in ("\t", "right", "l"):
         ui.switch(1)
     elif key in ("backtab", "left", "h"):
