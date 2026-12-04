@@ -2367,6 +2367,29 @@ def day_weather(d, units):
             f"💨{_num(d.get('wind'))} {'km/h' if metric else 'mph'}{RESET}")
 
 
+def outlook_line(days, units):
+    """The compact Today's glance ahead: where the weather is going, then the
+    next 4 days' icon and high: "cooling to 45° by Mon · rain Sun │ Sat 🌫️ 54° …"."""
+    today = time.strftime("%Y-%m-%d")
+    days = [d for d in days if isinstance(d, dict) and d.get("high") is not None]
+    now = next((d for d in days if d.get("date") == today), None)
+    ahead = [d for d in days if (d.get("date") or "") > today][:4]
+    if not now or not ahead:
+        return []
+    name = lambda d: time.strftime("%a", time.strptime(d["date"], "%Y-%m-%d"))  # noqa: E731
+    glance = "  ".join(f"{DIM}{name(d)}{RESET} {weather_icon(d.get('code'))} {d['high']:.0f}°" for d in ahead)
+    far = max(ahead, key=lambda d: abs(d["high"] - now["high"]))
+    diff = far["high"] - now["high"]
+    if abs(diff) < (3 if units == "metric" else 5):
+        trend = f"steady around {now['high']:.0f}°"
+    else:
+        trend = f"{'warming' if diff > 0 else 'cooling'} to {far['high']:.0f}° by {name(far)}"
+    wet = lambda kind: [name(d) for d in ahead if (d.get(kind) or 0) > 0 and (d.get("pop") or 0) >= 50]  # noqa: E731
+    bits = [trend] + [f"{word} {', '.join(names)}" for word, names in (("snow", wet("snow")), ("rain", wet("rain"))) if names]
+    # the words first: a narrow column clips the end of the line
+    return [(f"  {' · '.join(bits)}  {DIM}│{RESET} {glance}", None)]
+
+
 def hour_strip(hours):
     """The next 24 hours every 3, four to a line: "06:00 🌧️ 47° 💧89%"."""
     cells_ = []
@@ -2407,6 +2430,8 @@ def meeting_lines(detail=False):
         if isinstance(a, dict):
             color, mark = WEATHER_MARK.get(a.get("kind"), (YELLOW, "⚠️"))
             weather_lines.append((f"  {mark} {color}{a.get('text', '')}{RESET}", None))
+    if not detail:  # the next few days at a glance (zoomed, the agenda shows each)
+        weather_lines += outlook_line(days, units)
     if detail and hours:  # zoomed (z): the next 24 hours, then the calendar
         weather_lines += hour_strip(hours) + [("", None)]
     if data["error"]:
