@@ -270,18 +270,22 @@ def fetch_projects(hard=False):
 
 
 def fetch_calendar(hard=False):
-    """{"today": <calendar command output>, "tomorrow": {...}}."""
-    tomorrow = time.strftime("%Y-%m-%d", time.localtime(time.time() + 86400))
-    try:
-        later = cfg.clean(json.loads(run(CALENDAR_CMD + [tomorrow], 60) or ""))
-    except (TypeError, json.JSONDecodeError):
-        later = {"events": []}
+    """{"today": <calendar command output>, "tomorrow": {...}, "week": {date: {...}}}:
+    week is the 5 days after tomorrow, for the zoomed Today."""
+    def day(n):
+        date = time.strftime("%Y-%m-%d", time.localtime(time.time() + n * 86400))
+        try:
+            return date, cfg.clean(json.loads(run(CALENDAR_CMD + [date], 60) or ""))
+        except (TypeError, json.JSONDecodeError):
+            return date, {"events": []}
+    later = day(1)[1]
+    week = dict(day(n) for n in range(2, 7))
     try:
         today = cfg.clean(json.loads(run(CALENDAR_CMD, 60) or ""))
         today.setdefault("running", True)  # the command can say its source isn't running
     except (TypeError, json.JSONDecodeError):
-        return {"today": {"events": [], "synced": None}, "tomorrow": later}, f"{CALENDAR_CMD[0]} failed"
-    return {"today": today, "tomorrow": later}, None
+        return {"today": {"events": [], "synced": None}, "tomorrow": later, "week": week}, f"{CALENDAR_CMD[0]} failed"
+    return {"today": today, "tomorrow": later, "week": week}, None
 
 
 def fetch_weather(hard=False):
