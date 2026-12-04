@@ -2611,6 +2611,14 @@ def cells(text):
     return out
 
 
+def mark_matches(line, pattern, current=False):
+    """The search's matches in a line shown reversed (the current one's line
+    also yellow), outside any colour codes the line already has."""
+    on = f"\033[7m{YELLOW}" if current else "\033[7m"
+    return "".join(part if ANSI.fullmatch(part) else pattern.sub(lambda m: f"{on}{m.group(0)}\033[27m\033[39m", part)
+                   for part in ANSI.split(line))
+
+
 def visible_len(s):
     # Terminal cells, not characters: emoji like 🎯 take two.
     return sum(w for _, w in cells(ANSI.sub("", s)))
@@ -3096,6 +3104,7 @@ class Ui:
         self.popup = None  # [title, text, action] while the detail box is open
         self.mailbox = None  # {"id", "subject", "from", "scroll", "net", "total"} while a mail is open
         self.popup_scroll = 0
+        self.popup_find = None  # {"popup", "query", "at", "jump"}: / in the detail box, its matches marked
         self.zoom = None   # section name while zoomed in (z)
         self.preview_focus = False  # zoomed Mail: Tab moved into the preview below the list (j/k scroll it)
         self.preview_scroll = 0     # its scroll, in terminal rows; back to 0 on another mail
@@ -3390,6 +3399,41 @@ class Ui:
     def scroll_popup(self, delta):
         self.popup_scroll = max(0, self.popup_scroll + delta)
 
+    def find_in_popup(self):
+        """/ in the detail box: marks every match as you type and scrolls to
+        the first; ↑↓ (or n/N once Enter kept it) go to the previous/next."""
+        old = self.popup_find if self.popup_find and self.popup_find["popup"] is self.popup else None
+        find = {"popup": self.popup, "query": old["query"] if old else "", "at": 0, "jump": 0}
+        self.popup_find = find
+
+        def edited():
+            find["query"], find["at"], find["jump"] = self.prompt["text"], 0, 0
+
+        def move(step):
+            find["jump"] = step
+
+        def done(text):
+            if not text:
+                self.popup_find = None
+            return ""
+        self.prompt = {"label": "/ (↑↓ previous/next match)", "text": find["query"], "done": done,
+                       "live": True, "edited": edited, "move": move}
+
+    def popup_matches(self, wrapped):
+        """The lines of the box that hold the search text, and that text as a
+        pattern; scrolls to the current match after a jump."""
+        find = self.popup_find
+        if not find or find["popup"] is not self.popup or not find["query"]:
+            return [], None
+        pattern = re.compile(re.escape(find["query"]), re.I)
+        hits = [i for i, line in enumerate(wrapped) if pattern.search(ANSI.sub("", line))]
+        if hits:
+            if find["jump"] is not None:
+                find["at"] = (find["at"] + find["jump"]) % len(hits)
+                find["jump"] = None
+                self.popup_scroll = max(0, hits[find["at"]] - 3)
+        return hits, pattern
+
     def mailbox_lines(self, width, height):
         """The open mail: a box over the dashboard, the rendered mail in it."""
         mb = self.mailbox
@@ -3456,16 +3500,23 @@ class Ui:
             indent = len(para) - len(para.lstrip(" "))
             wrapped += textwrap.wrap(para, inner, subsequent_indent=" " * min(indent + 2, 12, inner // 2)) or [""]
         room = max(1, height - 8)
+        hits, pattern = self.popup_matches(wrapped)
         self.popup_scroll = min(self.popup_scroll, max(0, len(wrapped) - room))
         rows = wrapped[self.popup_scroll:self.popup_scroll + room]
+        if pattern:
+            current = hits[self.popup_find["at"]] if hits else -1
+            rows = [mark_matches(r, pattern, self.popup_scroll + i == current) for i, r in enumerate(rows)]
         scrolls = len(wrapped) > room
         footer = (("Enter open · " if action.get("open") else "") + ("j/k ↑↓ scroll · " if scrolls else "")
                   + ("l logs · " if action.get("logs") else "") + ("p previous logs · " if action.get("logs_prev") else "")
-                  + ("s shell · " if action.get("shell") else "")
+                  + ("s shell · " if action.get("shell") else "") + "/ search · "
                   + ("c copy TASK.md · " if action.get("task") else "c copy file · " if action.get("file")
                      else "c copy · " if action else "") + "Esc/Space close")
         if scrolls:
             footer += f" · {self.popup_scroll + len(rows)}/{len(wrapped)}"
+        if pattern:
+            found = f"{self.popup_find['at'] + 1}/{len(hits)} “{self.popup_find['query']}”" if hits else f"no “{self.popup_find['query']}”"
+            footer = f"{found}" + (" · n/N next/previous" if hits else "") + " · " + footer
         top = f"{CYAN}╭─ {BOLD}{clip(title, box_width - 6)}{RESET}{CYAN} " 
         top += "─" * max(0, box_width - 4 - visible_len(clip(title, box_width - 6))) + f"╮{RESET}"
         lines = [top]
@@ -4052,6 +4103,8 @@ Moving around
                   (elsewhere l switches column)
   Space on a pod  kubectl describe (status, conditions, events); in it: l logs,
                   p previous logs (the last crash), s shell, Enter its URL
+  / in a box      search it (describe, help, a task…): matches marked as you type,
+                  ↑↓ or n/N previous/next, Esc drops the search
   z               zoom the section full screen (z/Esc/q goes back)
                   zoomed Mail: Tab into the preview below (j/k space b scroll it, Tab back)
   1-9, 0          go to kitty tab 1–10 · g tab picker
@@ -4410,7 +4463,7 @@ def _process_key(ui, key, wakes):
     if ui.prompt:
         live, text_before = ui.prompt.get("live"), ui.prompt["text"]
         if live and key in ("up", "down", "pgup", "pgdn"):  # move through the matches
-            ui.move({"up": -1, "down": 1, "pgup": -10, "pgdn": 10}[key])
+            (ui.prompt.get("move") or ui.move)({"up": -1, "down": 1, "pgup": -10, "pgdn": 10}[key])
         elif key in ("\n", "\r"):
             prompt, ui.prompt = ui.prompt, None
             if prompt.get("live"):  # a search: Enter on an empty one clears it
@@ -4420,8 +4473,10 @@ def _process_key(ui, key, wakes):
                 if message:  # a chained prompt returns "" and sets the next one
                     ui.say(message)
         elif key == "\033":
-            ui.prompt = None
-            if live:
+            prompt, ui.prompt = ui.prompt, None
+            if prompt.get("edited"):
+                prompt["done"]("")
+            elif live:
                 ui.search_edited()
         elif key in ("\x7f", "\b"):
             ui.prompt["text"] = ui.prompt["text"][:-1]
@@ -4430,7 +4485,7 @@ def _process_key(ui, key, wakes):
         elif len(key) == 1 and key.isprintable():  # not "left", "backtab"…: those are ignored
             ui.prompt["text"] += key
         if live and ui.prompt and ui.prompt["text"] != text_before:
-            ui.search_edited()
+            (ui.prompt.get("edited") or ui.search_edited)()
         return False
     if ui.mailbox:
         mb = ui.mailbox
@@ -4492,6 +4547,12 @@ def _process_key(ui, key, wakes):
             ui.popup = None
             if message:
                 ui.say(message, 3)
+        elif key == "/":
+            ui.find_in_popup()
+        elif key in ("n", "N") and ui.popup_find and ui.popup_find["popup"] is ui.popup:
+            ui.popup_find["jump"] = 1 if key == "n" else -1
+        elif key == "\033" and ui.popup_find and ui.popup_find["popup"] is ui.popup:  # Esc: first the search
+            ui.popup_find = None
         elif key in ("c", "C"):
             ui.say(copy_popup(ui.popup), 3)
         elif key in ("l", "L") and ui.popup[2].get("logs"):
