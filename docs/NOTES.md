@@ -49,16 +49,18 @@ transcripts from `~/.claude/projects/`.
 
 ## Dashboard
 
-Two views, switched with `v`, each with its own cursor:
+Three views, cycled with `v` or chosen with F1/F2/F3, each with its own cursor:
 
-- **System view**: left column You (break timer, active time today and this
+- **Main view** (F1): left column You (break timer, active time today and this
   week, energy log), Today/Tomorrow (calendar), Sessions, Now (pinned tasks),
-  Tasks, Docker, Kubernetes. Right column Slack, Notifications, Mail, Notes,
-  PRs, Jira. The order is `VIEW_SECTIONS` in `mausi-dash`.
-- **Task view** (`mausi_taskview.py`): the task list on the left (Unsorted,
+  Tasks. Right column Slack, Notifications, Mail, Notes, PRs, Jira. The order
+  is `VIEW_SECTIONS` in `mausi-dash`.
+- **Task view** (F2, `mausi_taskview.py`): the task list on the left (Unsorted,
   Now, Active, other tasks, Personal, a dimmed Done group), the selected task's
   notes, sessions, tickets, PRs, mail and Slack on the right. Its docstring has
   the linking rules and the workflow stages.
+- **System view** (F3): load, memory, disks and the busiest processes on the
+  left; Docker containers and every local Kubernetes cluster on the right.
 
 Rendering is plain ANSI on a raw tty (no curses): each section returns
 `(text, action)` lines, and the keys act on the selected line's action. That

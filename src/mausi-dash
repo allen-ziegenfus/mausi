@@ -2951,7 +2951,7 @@ def _section_lines(name, rows, detail=False, width=None, history=False):
     return []
 
 
-VIEW_SECTIONS = {"Now": ("you", "today", "standup", "needs", "reminders", "sessions", "projects", "pinned", "tasks", "docker", "kube"),
+VIEW_SECTIONS = {"Now": ("you", "today", "standup", "needs", "reminders", "sessions", "projects", "pinned", "tasks"),
                  "Work": ("slack", "notifications", "mail", "notes", "prs", "boards", "jira", "jira_created", "recent"),
                  # the System view (v from the task view): its two columns
                  "System": ("system", "top_cpu", "apps", "top_mem"),
