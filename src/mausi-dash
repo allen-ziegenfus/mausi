@@ -862,26 +862,53 @@ class LogStream:
         self.action, self.previous = action, previous
         self.lines = collections.deque(maxlen=self.MAX)
         self.total = 0  # lines read, also those the ring dropped
+        self.paused = None  # when pause() stopped the follower of a view nobody looked at
+        self._start(action["logs_prev"] if previous else action["logs"])
+
+    def _start(self, cmd):
         self.running = True
-        cmd = action["logs_prev"] if previous else action["logs"]
         try:
-            self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
-                                         text=True, errors="replace", bufsize=1, start_new_session=True,
-                                         preexec_fn=die_with_parent)
+            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                                    text=True, errors="replace", bufsize=1, start_new_session=True,
+                                    preexec_fn=die_with_parent)
         except OSError as e:
             self.proc, self.running = None, False
             self.lines.append(f"couldn't start {cmd[0]}: {e}")
             return
-        threading.Thread(target=self._read, daemon=True).start()
+        self.proc = proc
+        threading.Thread(target=self._read, args=(proc,), daemon=True).start()
 
-    def _read(self):
-        for line in self.proc.stdout:
+    def _read(self, proc):
+        for line in proc.stdout:
             # kubectl --prefix: "[pod/<name>/<container>] " → "[<container>] "
             self.lines.append(re.sub(r"^\[pod/[^/\]]+/", "[", line.rstrip("\n").replace("\r", "")).expandtabs(4))
             self.total += 1
-        code = self.proc.wait()
-        self.lines.append(f"{DIM}── {'ended' if code == 0 else f'exited {code}'} ──{RESET}")
+        code = proc.wait()
+        if proc is not self.proc:  # resume() already started the next one
+            return
+        if self.paused:
+            self.lines.append(f"{DIM}── paused {time.strftime('%H:%M', time.localtime(self.paused))}: not looked at"
+                              f" for {LOG_IDLE // 60} minutes; it catches up when shown ──{RESET}")
+        else:
+            self.lines.append(f"{DIM}── {'ended' if code == 0 else f'exited {code}'} ──{RESET}")
         self.running = False
+
+    def pause(self):
+        """Stop following (the view keeps its lines); resume() catches up."""
+        if self.running and not self.previous:
+            self.paused = time.time()
+            self.stop()
+
+    def resume(self):
+        """Follow again from where pause() stopped: the lines written since
+        (a few seconds may show twice) and then new ones."""
+        if not self.paused:
+            return
+        since = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(self.paused - 2))
+        self.paused = None
+        cmd = [f"--since-time={since}" if a.startswith("--tail=") and self.action["logs"][0] == "kubectl"
+               else f"--since={since}" if a.startswith("--tail=") else a for a in self.action["logs"]]
+        self._start(cmd)
 
     def stop(self):
         if self.proc and self.proc.poll() is None:
@@ -889,6 +916,9 @@ class LogStream:
                 os.killpg(self.proc.pid, signal.SIGTERM)
             except OSError:
                 pass
+
+
+LOG_IDLE = 600  # a log view not shown for this long stops following until shown again
 
 
 def keep_trying(fn, popup):
@@ -1046,11 +1076,18 @@ def kube_lines(infra, detail=False):
             action = {"shell": [*kubectl, "exec", "-it", "-n", ns, name, "--", *SHELL_CMD], "name": name,
                       "logs": [*logs, "--follow"], "logs_prev": [*logs, "--previous"], "label": app,
                       "describe": [*kubectl, "describe", "pod", "-n", ns, name],
+                      "events": [*kubectl, "get", "events", "-n", ns, "--field-selector", f"involvedObject.name={name}",
+                                 "--sort-by=.lastTimestamp"],
                       "detail": (f"{ns}/{name}", "\n".join(
                           f"{x['name']}: {next(iter(x.get('state', {})), '?')}, ready={x.get('ready')}, "
                           f"restarts={x.get('restartCount', 0)}\n{x.get('image', '')}" for x in pod_containers(pod)))}
             if host:
                 action["open"] = f"http://{host}"
+            owner = next((o for o in pod["metadata"].get("ownerReferences", [])
+                          if o.get("kind") in ("ReplicaSet", "StatefulSet", "DaemonSet")), None)
+            if owner:  # its controller starts a new pod when this one is deleted
+                action["restart"] = [*kubectl, "delete", "pod", "-n", ns, name, "--wait=false"]
+                action["owner"] = f"{owner['kind']} {owner['name']}"
             dot = f"{GREEN}●{RESET}" if healthy else f"{RED}●{RESET}"
             restart_note = f" {YELLOW}↻{restarts}{RESET}" if restarts else ""
             lines.append((f"    {dot} {ns + '/' if ns != 'default' else ''}{app:<28} {ready:<4} "
@@ -3298,8 +3335,11 @@ class Ui:
         self.popup = None
         view = replace or next((lv for lv in self.logviews if lv["stream"].action.get("logs") == action.get("logs")
                                 and lv["stream"].previous == previous), None)
+        if view and view is not replace and view["stream"].paused:
+            view["stream"].resume()
         if view and view is not replace and view["stream"].running:
             self.logview = view
+            view["seen"] = time.time()
             return
         if view:
             view["stream"].stop()
@@ -3310,6 +3350,48 @@ class Ui:
             view = {"stream": LogStream(action, previous), "top": None, "wrap": True}
             self.logviews.append(view)
         self.logview = view
+        view["seen"] = time.time()
+
+    def pause_idle_logs(self):
+        """Log views not shown for LOG_IDLE stop following, so a forgotten one
+        costs no process; showing it catches up."""
+        now = time.time()
+        for lv in self.logviews:
+            if lv is self.logview:
+                lv["seen"] = now
+            elif lv["stream"].running and now - lv.get("seen", now) > LOG_IDLE:
+                lv["stream"].pause()
+
+    def open_events(self, action):
+        """e: the pod's events, newest first (Kubernetes keeps about an hour)."""
+        popup = [f"events {action['name']}", "loading kubectl get events…", action, "loading"]
+        self.popup, self.popup_scroll = popup, 0
+
+        def events():
+            r = subprocess.run(action["events"], capture_output=True, text=True, timeout=15)
+            rows = r.stdout.rstrip().splitlines()
+            if r.returncode:
+                popup[1] = f"kubectl get events failed: {r.stderr.strip()}"
+            elif len(rows) < 2:
+                popup[1] = "No events for this pod. Kubernetes keeps events for about an hour."
+            else:
+                popup[1] = "\n".join([rows[0], *reversed(rows[1:])])
+            popup[3] = None
+        threading.Thread(target=keep_trying(events, popup), daemon=True).start()
+
+    def ask_restart(self, action):
+        """r: delete the pod after a y, its ReplicaSet/StatefulSet starts a new one."""
+        if not action.get("restart"):
+            self.say(f"{action['name']} has no controller to start it again: not deleting it", 3)
+            return
+
+        def restart():
+            r = subprocess.run(action["restart"], capture_output=True, text=True, timeout=30)
+            if r.returncode:
+                return f"couldn't delete {action['name']}: {(r.stderr.strip().splitlines() or ['?'])[-1][:100]}"
+            self.popup = None
+            return f"deleted {action['name']}: {action['owner']} starts a new pod (its logs: l on the new one)"
+        self.confirm = (f"Restart {action['name']}: delete the pod, {action['owner']} starts a new one?", restart)
 
     def close_logs(self):
         """x: stop the log view on screen and free its key."""
@@ -3323,6 +3405,9 @@ class Ui:
         i = LOG_FKEYS.index(key)
         if i < len(self.logviews):
             self.logview, self.popup = self.logviews[i], None
+            self.logview["seen"] = time.time()
+            if self.logview["stream"].paused:
+                self.logview["stream"].resume()
         else:
             self.say("no log view on that key: l on a pod or container opens one", 3)
 
@@ -3333,7 +3418,7 @@ class Ui:
                 ("F3", "System", not on and self.system)]
         logs = [(LOG_FKEYS[i].upper(), ("◂ " if lv["stream"].previous else "")
                  + lv["stream"].action.get("label", lv["stream"].action["name"])[:24]
-                 + ("" if lv["stream"].running else " ✓"), lv is on) for i, lv in enumerate(self.logviews)]
+                 + (" ⏸" if lv["stream"].paused else "" if lv["stream"].running else " ✓"), lv is on) for i, lv in enumerate(self.logviews)]
         return "  ".join(f"{BOLD}{CYAN}{k} {name}{RESET}" if active else f"{DIM}{k}{RESET} {name}"
                          for k, name, active in main + logs)
 
@@ -3346,7 +3431,8 @@ class Ui:
                 f"  {state} · {where} {DIM}· {st.total} lines{RESET}")
         keys = ("Esc/q back (keeps streaming) · x close · ↑↓/jk scroll · space/b page · g top · G follow · w wrap"
                 + (" · p previous logs" if st.action.get("logs_prev") and not st.previous else " · p current logs" if st.previous else "")
-                + (" · d describe" if st.action.get("describe") else "") + (" · s shell" if st.action.get("shell") else "")
+                + (" · d describe" if st.action.get("describe") else "") + (" · e events" if st.action.get("events") else "")
+                + (" · r restart" if st.action.get("restart") else "") + (" · s shell" if st.action.get("shell") else "")
                 + " · t in a kitty tab")
         return tabs, keys
 
@@ -3509,7 +3595,8 @@ class Ui:
         scrolls = len(wrapped) > room
         footer = (("Enter open · " if action.get("open") else "") + ("j/k ↑↓ scroll · " if scrolls else "")
                   + ("l logs · " if action.get("logs") else "") + ("p previous logs · " if action.get("logs_prev") else "")
-                  + ("s shell · " if action.get("shell") else "") + "/ search · "
+                  + ("s shell · " if action.get("shell") else "") + ("e events · " if action.get("events") else "")
+                  + ("r restart · " if action.get("restart") else "") + "/ search · "
                   + ("c copy TASK.md · " if action.get("task") else "c copy file · " if action.get("file")
                      else "c copy · " if action else "") + "Esc/Space close")
         if scrolls:
@@ -4098,11 +4185,15 @@ Moving around
   F1 / F2 / F3    straight to Now | Work / Tasks / System, from any view or zoom
   l on a pod or container   its log view, full screen and following, on the next free
                   key F4…F12 (the header lists them). Esc/q back (it keeps streaming;
-                  its F-key brings it back) · x close · j/k scroll (pauses) · G follow
-                  · w wrap · p previous run · d describe · s shell · t in a kitty tab
+                  its F-key brings it back; after 10 minutes unseen it pauses, ⏸,
+                  and catches up when shown) · x close · j/k scroll (pauses) · G follow
+                  · w wrap · p previous run · d describe · e events · r restart · s shell
+                  · t in a kitty tab
                   (elsewhere l switches column)
   Space on a pod  kubectl describe (status, conditions, events); in it: l logs,
                   p previous logs (the last crash), s shell, Enter its URL
+                  e events (newest first), r restart (deletes the pod after y;
+                  its Deployment or StatefulSet starts a new one)
   / in a box      search it (describe, help, a task…): matches marked as you type,
                   ↑↓ or n/N previous/next, Esc drops the search
   z               zoom the section full screen (z/Esc/q goes back)
@@ -4394,6 +4485,7 @@ def main():
                 threading.Thread(
                     target=fetch_jira, args=({r["ticket"] for r in rows},),
                     daemon=True).start()
+            ui.pause_idle_logs()
             ui.draw(rows)
             pa = ui.popup[2] if ui.popup else {}
             loading = ((pa.get("issue") and issue_data(pa["issue"]) is None)
@@ -4562,6 +4654,10 @@ def _process_key(ui, key, wakes):
         elif key in ("s", "S") and ui.popup[2].get("shell"):
             perform(ui.popup[2], "shell")
             ui.popup = None
+        elif key in ("e", "E") and ui.popup[2].get("events"):
+            ui.open_events(ui.popup[2])
+        elif key in ("r", "R") and ui.popup[2].get("describe"):
+            ui.ask_restart(ui.popup[2])
         elif key in ("\033", " ", "q", "v", "?"):
             ui.popup = None
         return False
@@ -4585,6 +4681,10 @@ def _process_key(ui, key, wakes):
             ui.open_logs(action, previous=not lv["stream"].previous, replace=lv)
         elif key in ("d", "D") and action.get("describe"):
             ui.open_popup_for(action)
+        elif key in ("e", "E") and action.get("events"):
+            ui.open_events(action)
+        elif key in ("r", "R") and action.get("describe"):
+            ui.ask_restart(action)
         elif key in ("s", "S") and action.get("shell"):
             perform(action, "shell")
         elif key in ("t", "T"):
