@@ -70,6 +70,7 @@ Infra is refreshed in a background thread because kubectl against a dead
 cluster can take seconds; the session list redraws every couple of seconds.
 """
 import calendar
+import datetime
 import json
 import os
 import re
@@ -194,7 +195,7 @@ if not cfg.BOARD:  # the collector never fetches a board then: Tasks reads the o
     work_data = {"error": "no board configured"}
 meetings = {"events": [], "synced": None, "error": None}
 meetings_tomorrow = {"events": []}
-meetings_week = {}  # zoomed Today: date -> events, the 5 days after tomorrow
+meetings_week = {}  # zoomed Today: date -> {"events", "error"}, the 5 days after tomorrow
 weather = {"alerts": []}  # [commands] weather: big changes today and tomorrow
 mail = None  # the mail command's output: Inbox mail (all of it in zoom, unread otherwise)
 projects_data = None  # the projects source: {"groups": [{"name", "projects": [...]}]}
@@ -2402,9 +2403,11 @@ def hour_strip(hours):
     return [("  " + "   ".join(cells_[i:i + 4]), None) for i in range(0, len(cells_), 4)]
 
 
-def day_event_lines(events):
-    """A later day's events in the zoomed Today (no countdowns)."""
-    lines = []
+def day_event_lines(day):
+    """A later day's events in the zoomed Today (no countdowns); a day the
+    calendar command failed on says so instead of looking free."""
+    events = day.get("events") or []
+    lines = [(f"  {RED}{day['error']}{RESET}", None)] if day.get("error") else []
     for e in events:
         span = "all day    " if e["allday"] else f"{e['start'][11:16]}–{e['end'][11:16]}"
         action = {"detail": (span + (f" · {e['location']}" if e.get("location") else ""), e["title"])}
@@ -2486,16 +2489,16 @@ def meeting_lines(detail=False):
             lines.append((f"  {DIM}tomorrow {span}  {e['title']}{RESET}", action))
     if detail:  # the week ahead: each day's weather and events
         by_date = {d.get("date"): d for d in days if isinstance(d, dict)}
-        tomorrow = time.strftime("%Y-%m-%d", time.localtime(now + 86400))
-        ahead = [(tomorrow, later.get("events", []))] + sorted((week or {}).items())
-        for date, events in ahead:
+        tomorrow = (datetime.date.today() + datetime.timedelta(days=1)).isoformat()
+        ahead = [(tomorrow, later)] + sorted((week or {}).items())
+        for date, day in ahead:
             try:
                 label = time.strftime("%a %-d %b", time.strptime(date, "%Y-%m-%d"))
             except ValueError:
                 continue
             label = f"Tomorrow {DIM}{label}{RESET}" if date == tomorrow else label
             lines += [("", None), (f"{BOLD}{label}{RESET}" + day_weather(by_date.get(date), units), None)]
-            lines += day_event_lines(events)
+            lines += day_event_lines(day)
     return lines
 
 
@@ -4384,8 +4387,7 @@ def on_context(name, entry):
             meetings = dict(today, error=error if not today.get("events") and error else None)
             meetings.setdefault("running", True)
             meetings_tomorrow = (data or {}).get("tomorrow") or {"events": []}
-            meetings_week = {k: v.get("events", []) for k, v in ((data or {}).get("week") or {}).items()
-                             if isinstance(v, dict)}
+            meetings_week = {k: v for k, v in ((data or {}).get("week") or {}).items() if isinstance(v, dict)}
 
 
 def start_loops():

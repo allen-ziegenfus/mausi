@@ -19,6 +19,7 @@ Whoever holds the lock on CONTEXT + ".lock" is the collector:
 `mausi context --watch` runs a collector on its own (a service, or for the Go
 port); a dashboard started next to it only reads.
 """
+import datetime
 import fcntl
 import glob
 import html
@@ -272,12 +273,14 @@ def fetch_projects(hard=False):
 def fetch_calendar(hard=False):
     """{"today": <calendar command output>, "tomorrow": {...}, "week": {date: {...}}}:
     week is the 5 days after tomorrow, for the zoomed Today."""
+    first = datetime.date.today()  # calendar days, so a DST change can't skip or repeat one
+
     def day(n):
-        date = time.strftime("%Y-%m-%d", time.localtime(time.time() + n * 86400))
+        date = (first + datetime.timedelta(days=n)).isoformat()
         try:
             return date, cfg.clean(json.loads(run(CALENDAR_CMD + [date], 60) or ""))
-        except (TypeError, json.JSONDecodeError):
-            return date, {"events": []}
+        except (TypeError, json.JSONDecodeError):  # shown as unknown, not as a free day
+            return date, {"events": [], "error": f"{CALENDAR_CMD[0]} failed"}
     later = day(1)[1]
     week = dict(day(n) for n in range(2, 7))
     try:

@@ -48,8 +48,9 @@ def fetch(lat, lon, us):
     with urllib.request.urlopen(f"{API}?{urllib.parse.urlencode(q)}", timeout=20) as r:
         data = json.load(r)
     d, h = data["daily"], data.get("hourly") or {}
-    # hourly times are the place's local time, like the dashboard's clock
-    now = datetime.datetime.now().strftime("%Y-%m-%dT%H:00")
+    # hourly times are the place's local time (timezone=auto), which needn't be this machine's
+    here = datetime.timezone(datetime.timedelta(seconds=data.get("utc_offset_seconds") or 0))
+    now = datetime.datetime.now(here).strftime("%Y-%m-%dT%H:00")
     hours = [{"time": t, "temp": h["temperature_2m"][i], "feels": h["apparent_temperature"][i],
               "pop": h["precipitation_probability"][i], "code": h["weather_code"][i],
               "sky": SKY.get(h["weather_code"][i], "")}
