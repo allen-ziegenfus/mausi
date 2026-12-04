@@ -2332,10 +2332,37 @@ def weather_summary(days, units):
     return f" {d['high']:.0f}/{d['low']:.0f}°{'C' if units == 'metric' else 'F'}{sky}"
 
 
+def forecast_lines(days, hours, units):
+    """The zoomed Today's forecast: every 3 hours for the next day, then each
+    day from today on (high/low, feels-like high, chance and amount of rain or
+    snow, wind, sky)."""
+    metric = units == "metric"
+    amt, wind = ("mm", "km/h") if metric else ("in", "mph")
+    num = lambda v, f=".0f": "–" if v is None else format(v, f)  # noqa: E731
+    lines = [("", None), (f"{BOLD}Forecast{RESET} {DIM}°{'C' if metric else 'F'}{RESET}", None)]
+    for h in [h for h in hours if isinstance(h, dict)][::3][:8]:
+        t = h.get("time") or ""
+        pop = h.get("pop") or 0
+        lines.append((f"  {t[11:16]}  {num(h.get('temp')):>4}°  {DIM}feels{RESET} {num(h.get('feels')):>3}"
+                      f"  {CYAN if pop >= 50 else DIM}{pop:>3}%{RESET}  {h.get('sky', '')}", None))
+    today = time.strftime("%Y-%m-%d")
+    ahead = [d for d in days if isinstance(d, dict) and (d.get("date") or "") >= today]
+    if ahead:
+        lines.append(("", None))
+    for d in ahead:
+        day = "Today" if d["date"] == today else time.strftime("%a %-d", time.strptime(d["date"], "%Y-%m-%d"))
+        snow, rain, pop = d.get("snow") or 0, d.get("rain") or 0, d.get("pop") or 0
+        fall = f"{snow:.1f}{amt} snow" if snow else f"{rain:.{0 if metric else 2}f}{amt}" if rain else ""
+        lines.append((f"  {day:<6} {num(d.get('high')):>4}/{num(d.get('low')):<3}  {DIM}feels{RESET} "
+                      f"{num(d.get('feels_high')):>3}  {CYAN if pop >= 50 else DIM}{pop:>3}%{RESET} {fall:<10}  "
+                      f"{DIM}wind {num(d.get('wind')):>2} {wind}{RESET}  {d.get('sky', '')}", None))
+    return lines
+
+
 def meeting_lines(detail=False):
     with lock:
         data, later, alerts = meetings, meetings_tomorrow, weather.get("alerts") or []
-        days, units = weather.get("days") or [], weather.get("units")
+        days, units, hours = weather.get("days") or [], weather.get("units"), weather.get("hours") or []
     now = time.time()
     synced = data.get("synced")
     head = f"{BOLD}Today{RESET}" + weather_summary(days, units)
@@ -2344,6 +2371,8 @@ def meeting_lines(detail=False):
         if isinstance(a, dict):
             color, mark = WEATHER_MARK.get(a.get("kind"), (YELLOW, "!"))
             weather_lines.append((f"  {color}{mark} {a.get('text', '')}{RESET}", None))
+    if detail and (days or hours):  # zoomed (z): the forecast, then the calendar
+        weather_lines += forecast_lines(days, hours, units) + [("", None)]
     if data["error"]:
         return [(f"{head} {RED}{data['error']}{RESET}", None)] + weather_lines
     if synced:

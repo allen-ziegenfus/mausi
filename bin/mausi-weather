@@ -11,9 +11,12 @@ or more: default 10 °F / 6 °C), wet after a dry day (--rain: default 0.1 in /
 2.5 mm), or brings snow (--snow: default 0.5 in / 10 mm) or freezing rain.
 
 Prints {"alerts": [{"day", "kind", "text"}], "days": [{"date", "high", "low",
-"feels_high", "rain", "snow", "code", "sky"}], "units"}: alerts for today and
-tomorrow, nothing when the weather stays about the same; "sky" is the weather
-code in a few words ("partly cloudy", "light rain").
+"feels_high", "rain", "snow", "pop", "wind", "code", "sky"}], "hours": [{"time",
+"temp", "feels", "pop", "code", "sky"}], "units"}: alerts for today and
+tomorrow, nothing when the weather stays about the same; days from yesterday
+to six days ahead, hours for the next 24; "sky" is the weather code in a few
+words ("partly cloudy", "light rain"), "pop" the chance of rain or snow in %,
+"wind" the strongest wind (mph or km/h).
 """
 import argparse
 import datetime
@@ -35,19 +38,30 @@ SKY = {0: "clear", 1: "mostly clear", 2: "partly cloudy", 3: "overcast", 45: "fo
 
 
 def fetch(lat, lon, us):
-    q = {"latitude": lat, "longitude": lon, "timezone": "auto", "past_days": 1, "forecast_days": 2,
+    q = {"latitude": lat, "longitude": lon, "timezone": "auto", "past_days": 1, "forecast_days": 7,
          "daily": "temperature_2m_max,temperature_2m_min,apparent_temperature_max,"
-                  "rain_sum,showers_sum,snowfall_sum,weather_code"}
+                  "rain_sum,showers_sum,snowfall_sum,weather_code,"
+                  "precipitation_probability_max,wind_speed_10m_max",
+         "hourly": "temperature_2m,apparent_temperature,precipitation_probability,weather_code"}
     if us:
-        q |= {"temperature_unit": "fahrenheit", "precipitation_unit": "inch"}
+        q |= {"temperature_unit": "fahrenheit", "precipitation_unit": "inch", "wind_speed_unit": "mph"}
     with urllib.request.urlopen(f"{API}?{urllib.parse.urlencode(q)}", timeout=20) as r:
-        d = json.load(r)["daily"]
+        data = json.load(r)
+    d, h = data["daily"], data.get("hourly") or {}
+    # hourly times are the place's local time, like the dashboard's clock
+    now = datetime.datetime.now().strftime("%Y-%m-%dT%H:00")
+    hours = [{"time": t, "temp": h["temperature_2m"][i], "feels": h["apparent_temperature"][i],
+              "pop": h["precipitation_probability"][i], "code": h["weather_code"][i],
+              "sky": SKY.get(h["weather_code"][i], "")}
+             for i, t in enumerate(h.get("time") or []) if t >= now][:24]
     # snow comes in inches with precipitation_unit=inch, else in cm: make that mm
     snow = [(s or 0) if us else (s or 0) * 10 for s in d["snowfall_sum"]]
     return [{"date": d["time"][i], "high": d["temperature_2m_max"][i], "low": d["temperature_2m_min"][i],
              "feels_high": d["apparent_temperature_max"][i],
              "rain": (d["rain_sum"][i] or 0) + (d["showers_sum"][i] or 0), "snow": snow[i],
-             "code": d["weather_code"][i], "sky": SKY.get(d["weather_code"][i], "")} for i in range(len(d["time"]))]
+             "pop": d["precipitation_probability_max"][i], "wind": d["wind_speed_10m_max"][i],
+             "code": d["weather_code"][i], "sky": SKY.get(d["weather_code"][i], "")}
+            for i in range(len(d["time"]))], hours
 
 
 def compare(prev, day, label, a, us):
@@ -85,7 +99,7 @@ def main():
     a.rain = a.rain if a.rain is not None else (0.1 if us else 2.5)
     a.snow = a.snow if a.snow is not None else (0.5 if us else 10)
     try:
-        days = fetch(a.lat, a.lon, us)
+        days, hours = fetch(a.lat, a.lon, us)
     except Exception as e:
         print(f"mausi-weather: {e}", file=sys.stderr)
         sys.exit(1)
@@ -99,7 +113,7 @@ def main():
         alerts += compare(days[i - 1], days[i], "Today", a, us)
     if i + 1 < len(days) and days_ok[i] and days_ok[i + 1]:
         alerts += compare(days[i], days[i + 1], datetime.date.fromisoformat(days[i + 1]["date"]).strftime("%a"), a, us)
-    json.dump({"alerts": alerts, "days": days, "units": a.units}, sys.stdout)
+    json.dump({"alerts": alerts, "days": days, "hours": hours, "units": a.units}, sys.stdout)
     print()
 
 
