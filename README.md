@@ -224,6 +224,17 @@ Each of these is off until you configure it:
   done = "~/bin/charges --ack {id}"
   triage = true
   ```
+
+  With `folder` in place of `command`, it's a second Mail section for that mail
+  folder, with the same keys, preview and mail box. It runs `[commands] mail`
+  with `--folder` and `--days`, as `mausi-mail` takes them. Its mails don't go
+  to triage.
+
+  ```toml
+  [sections.orders]
+  folder = "INBOX/Orders"
+  days = 7                      # default 14
+  ```
 - **`[notifications] capture = true`** (Linux): the dashboard runs
   `mausi-notif-capture`, which logs every desktop notification from D-Bus, for
   the Notifications and Slack sections.

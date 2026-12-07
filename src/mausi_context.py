@@ -101,12 +101,12 @@ def mark_review_merges(data):
     return data
 
 
-def fetch_mail(hard=False):
+def fetch_mail(hard=False, cmd=MAIL_CMD):
     """The mail command's output: {"unread": [...], ...}."""
     try:
-        return cfg.clean(json.loads(run(MAIL_CMD, 60) or "")), None
+        return cfg.clean(json.loads(run(cmd, 60) or "")), None
     except (TypeError, json.JSONDecodeError):
-        return None, f"{MAIL_CMD[0]} failed"
+        return None, f"{cmd[0]} failed"
 
 
 def fetch_mail_sync(hard=False):
@@ -165,7 +165,11 @@ def fetch_reminders(hard=False):
 
 def section_fetch(key, conf):
     """The fetch for a [sections.<key>] section. triage = true: its items go
-    to triage too, unless the command hands over its own digest."""
+    to triage too, unless the command hands over its own digest. One with a
+    mail folder gets that folder's mail, as fetch_mail's (never to triage)."""
+    if conf["folder"]:
+        return lambda hard=False: fetch_mail(hard, conf["command"])
+
     def fetch(hard=False):
         out, error = fetch_items([conf["command"]], conf["title"])
         if out and conf["triage"] and not out["digests"] and out["items"]:

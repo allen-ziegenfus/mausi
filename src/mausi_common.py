@@ -390,15 +390,23 @@ SECTION_PROBLEMS = []  # [sections] entries custom_sections() had to leave out
 def custom_sections(clashes=False):
     """[sections.<key>]: sections from any command that prints items (see
     README, "Your own sections"). {key: {"title", "command": argv, "every":
-    seconds, "done": argv template or [], "triage": bool}}; one without a
-    command, or (unless clashes) named like a built-in section, is left out."""
+    seconds, "done": argv template or [], "triage": bool, "folder", "days"}};
+    one without a command, or (unless clashes) named like a built-in section,
+    is left out. With folder (a mail folder) it's a Mail section of that
+    folder: the command is [commands] mail with --folder and --days."""
     out = {}
     for key, conf in (config().get("sections") or {}).items():
-        if not isinstance(conf, dict) or not str(conf.get("command") or "").strip() or (key in BUILTIN_SECTIONS and not clashes):
+        if not isinstance(conf, dict) or (key in BUILTIN_SECTIONS and not clashes):
+            continue
+        folder = str(conf.get("folder") or "").strip()
+        source = str((get("commands", "mail") if folder else conf.get("command")) or "")
+        if not source.strip():
+            if folder:
+                SECTION_PROBLEMS.append(f"[sections.{key}]: folder needs [commands] mail")
             continue
         done = str(conf.get("done") or "")
         try:
-            command = shlex.split(os.path.expanduser(str(conf["command"])))
+            command = shlex.split(os.path.expanduser(source))
             done = shlex.split(os.path.expanduser(done)) if done.strip() else []
         except ValueError as e:  # an unbalanced quote: leave the section out, say so
             SECTION_PROBLEMS.append(f"[sections.{key}]: can't read the command: {e}")
@@ -407,11 +415,19 @@ def custom_sections(clashes=False):
             every = max(10, int(conf.get("every") or 300))
         except (TypeError, ValueError):
             every = 300
+        try:
+            days = max(1, int(conf.get("days") or 14))
+        except (TypeError, ValueError):
+            days = 14
+        if folder:
+            command += [f"--folder={folder}", f"--days={days}"]
         out[key] = {"title": str(conf.get("title") or key.replace("_", " ").capitalize()),
                     "command": command,
                     "every": every,
                     "done": done,
-                    "triage": bool(conf.get("triage"))}
+                    "triage": bool(conf.get("triage")),
+                    "folder": folder,
+                    "days": days}
     return out
 
 

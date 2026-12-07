@@ -18,6 +18,7 @@ days of the Inbox (default 14), newest first, in the fields mausi's Mail
 section reads; "sent" is the Sent folder's mails of those days (date,
 subject, recipients, hashed thread ids), so a mail already answered shows.
 
+    mausi-mail ... --folder INBOX/Orders # list that folder in place of the Inbox (no "sent", no cache)
     mausi-mail ... --raw MESSAGE-ID      # the whole mail (RFC 822), still unread
     mausi-mail ... --delete MESSAGE-ID   # move it to the trash folder
     mausi-mail ... --search "WORDS"      # mails with all the words, in every folder but
@@ -259,15 +260,37 @@ def find(imap, wanted, readonly=True, hint=None):
     raise SystemExit(f"no mail with {header} {value}")
 
 
+def arrived(meta):
+    """The INTERNALDATE (when the server got the mail) in a fetch answer, or None."""
+    m = re.search(rb'INTERNALDATE "([^"]+)"', meta)
+    try:
+        return datetime.datetime.strptime(m.group(1).decode().strip(), "%d-%b-%Y %H:%M:%S %z") if m else None
+    except ValueError:
+        return None
+
+
+def mail_date(msg, meta):
+    """When the mail was sent, in local time. Some mails have no Date header:
+    then when it arrived (the server's date, else the newest Received header);
+    1970 if nothing says, so it sorts last and never looks new."""
+    received = str(msg.get("Received") or "").rpartition(";")[2]
+    for value in (msg["Date"], arrived(meta), received):
+        try:
+            when = value if isinstance(value, datetime.datetime) else email.utils.parsedate_to_datetime(str(value or ""))
+            if when.tzinfo is None:  # "-0000": UTC, sender's zone unknown
+                when = when.replace(tzinfo=datetime.timezone.utc)
+            return when.astimezone()
+        except (TypeError, ValueError, IndexError, OverflowError):
+            continue
+    return datetime.datetime.fromtimestamp(0).astimezone()
+
+
 def summary(meta, raw, mine, web, folder=None):
     """One mail as the list shows it (from its flags and its first bytes)."""
     flags = re.search(rb"FLAGS \(([^)]*)\)", meta)
     flags = flags.group(1).decode() if flags else ""
     msg = email.message_from_bytes(raw)
-    try:
-        when = email.utils.parsedate_to_datetime(msg["Date"]).astimezone()
-    except (TypeError, ValueError):
-        when = datetime.datetime.now().astimezone()
+    when = mail_date(msg, meta)
     name, addr = email.utils.parseaddr(text(msg["From"]))
     to = {x[1].lower() for x in email.utils.getaddresses([text(msg.get("To")), text(msg.get("Cc"))])}
     out = {"from": name or addr, "from_addr": addr, "subject": text(msg["Subject"]) or "(no subject)",
@@ -314,7 +337,7 @@ def sent_list(imap, days):
     uids = data[0].split()[-MAX:] if data and data[0] else []
     if not uids:
         return []
-    _, rows = imap.uid("fetch", b",".join(uids), "(UID FLAGS BODY.PEEK[HEADER])")
+    _, rows = imap.uid("fetch", b",".join(uids), "(UID FLAGS INTERNALDATE BODY.PEEK[HEADER])")
     out = []
     for row in rows:
         if isinstance(row, tuple):
@@ -395,11 +418,8 @@ def search(connect, query, mine, web, limit, all_folders=False):
             for r in rows:
                 if isinstance(r, tuple):
                     m = summary(r[0], r[1], mine, web, shown)
-                    when = re.search(rb'INTERNALDATE "([^"]+)"', r[0])
-                    try:
-                        m["_t"] = datetime.datetime.strptime(when.group(1).decode(), "%d-%b-%Y %H:%M:%S %z").timestamp()
-                    except (AttributeError, ValueError):
-                        m["_t"] = 0
+                    when = arrived(r[0])
+                    m["_t"] = when.timestamp() if when else 0
                     out.append(m)
             return out
         except (imaplib.IMAP4.error, OSError):  # this folder is left out; the connection too
@@ -524,7 +544,8 @@ def main():
     ap.add_argument("--maildir", default="", help="the account's folder in the local copy, for folder names")
     ap.add_argument("--skip", default=SKIP_LOCAL,
                     help="regex: local-copy folders a search leaves out (trash, spam, drafts; in the account's language)")
-    ap.add_argument("--folder", help="for --raw/--delete: the folder it's in (as --search shows it), looked in first")
+    ap.add_argument("--folder", help="list this folder in place of the Inbox; for --raw/--delete: the folder "
+                    "it's in (as --search shows it), looked in first")
     ap.add_argument("--all-folders", action="store_true", help="--search the trash, spam, drafts and templates too")
     ap.add_argument("--cache", default=CACHE, help=f"where listed mails are kept whole (default {CACHE}; '' = nowhere)")
     a = ap.parse_args()
@@ -577,28 +598,33 @@ def main():
                 return act(imap, a)
             finally:
                 imap.logout()
-        imap.select("INBOX", readonly=True)
+        box = "INBOX"
+        if a.folder:
+            box = next((n for n, t, _ in folders(imap) if t == a.folder), None)
+        if not box or imap.select(box, readonly=True)[0] != "OK":
+            print(f"no folder {a.folder or box} on the server", file=sys.stderr)
+            return 1
         since = (datetime.date.today() - datetime.timedelta(days=a.days)).strftime("%d-%b-%Y")
         _, data = imap.uid("search", None, "SINCE", since)
         uids = data[0].split()[-MAX:]
         messages, listed = [], {}
         if uids:
-            _, rows = imap.uid("fetch", b",".join(uids), "(UID FLAGS RFC822.SIZE BODY.PEEK[]<0.20000>)")
+            _, rows = imap.uid("fetch", b",".join(uids), "(UID FLAGS INTERNALDATE RFC822.SIZE BODY.PEEK[]<0.20000>)")
             for row in rows:
                 if not isinstance(row, tuple):
                     continue
-                m = summary(row[0], row[1], mine, a.web)
+                m = summary(row[0], row[1], mine, a.web, a.folder)
                 uid, size = re.search(rb"UID (\d+)", row[0]), re.search(rb"RFC822.SIZE (\d+)", row[0])
                 if uid:
                     listed[m["message_id"]] = (uid.group(1), int(size.group(1)) if size else 0)
                 messages.append(m)
-            if a.cache:
+            if a.cache and not a.folder:  # the cache holds the Inbox's mails only
                 try:
                     cache_sync(imap, a.cache, listed)
                 except (imaplib.IMAP4.error, OSError) as e:  # the list still counts
                     print(f"cache: {e}", file=sys.stderr)
         try:
-            sent = sent_list(imap, a.days)
+            sent = [] if a.folder else sent_list(imap, a.days)
         except (imaplib.IMAP4.error, OSError) as e:  # the Inbox still counts
             print(f"sent: {e}", file=sys.stderr)
             sent = []
