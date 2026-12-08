@@ -175,6 +175,8 @@ Each of these is off until you configure it:
   `{"events": [{"title", "start": "YYYY-MM-DDTHH:MM", "end", "allday", "location", "meet"}], "synced": "…"}`.
   It gets an optional `YYYY-MM-DD` argument for another day. Adds the Today section and meeting reminders.
   An event can also have `"attendees"`, a list of names: Enter on it then shows them, and Enter again joins.
+  On macOS, `bin/mausi-calendar` covers every Calendar.app account; it needs an `events` command
+  (EventKit events as JSON) at `~/.local/bin/events`, which isn't part of mausi.
 - **`[commands] mail`**: a command that prints the Inbox as JSON
   (`{"unread": [...], "messages": [...]}`; see `mail_lines` in `mausi-dash`).
   `mail_open` opens one. `bin/mausi-mail --host imap.example.com --user
