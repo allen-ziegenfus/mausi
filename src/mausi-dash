@@ -1950,7 +1950,7 @@ def mail_lines(detail=False, width=None, key=None):
         star = (f"{CYAN}●{RESET}" if not m.get("read") else " ") + star
         if m.get("message_id") in _deleting:  # its delete is running (in the background)
             color, star = DIM, "⏳"
-        action = {"open": m["url"], "message_id": m.get("message_id"), "subject": m["subject"],
+        action = {"open": m["url"], "message_id": m.get("message_id"), "subject": m["subject"], "from_addr": m.get("from_addr", ""),
                   "task_seed": mail_task_seed(m),
                   "detail": (f"{m['from']} · {m['date'].replace('T', ' ')}",
                                                m["subject"] + ("\n\n" + m["body"] if m.get("body") else ""))}
@@ -2240,7 +2240,7 @@ def mail_search_lines():
     for m in q["messages"]:
         star = (f"{CYAN}●{RESET}" if not m.get("read") else " ") + (f"{YELLOW}★{RESET}" if m.get("starred") else " ")
         color = DIM if m["list"] or not m["to_me"] or m.get("read") else ""
-        action = {"open": m["url"], "message_id": m.get("message_id"), "subject": m["subject"],
+        action = {"open": m["url"], "message_id": m.get("message_id"), "subject": m["subject"], "from_addr": m.get("from_addr", ""),
                   "task_seed": mail_task_seed(m),
                   "detail": (f"{m['from']} · {m['date'].replace('T', ' ')} · {m.get('folder', '')}",
                              m["subject"] + ("\n\n" + m["body"] if m.get("body") else ""))}
@@ -3510,7 +3510,7 @@ class Ui:
         inner_w, inner_h = box_w - 4, box_h - 3 - len(heads)
         mb["page"] = max(1, inner_h - 2)  # space/b: a page, with 2 lines over from the last
         title = clip(f"{BOLD}{mb['subject']}{RESET}{CYAN}", box_w - 8)
-        keys = ("j/k ↑↓ space scroll · d delete · A archive · s save PDF · " + ("H mail · " if mb.get("raw") else "H headers · ")
+        keys = ("j/k ↑↓ space scroll · d delete · A archive · s save PDF · x all from sender · " + ("H mail · " if mb.get("raw") else "H headers · ")
                 + ("1-9 open link · l mail · " if mb.get("links") else "l links · ") + ("" if mb["net"] or not RENDER_CMD else "i images · ")
                 + "o browser · f full screen · q close")
         out = [f"\033[{row};{col + 1}H{CYAN}╭─ {title} " + "─" * max(0, box_w - 5 - visible_len(title)) + f"╮{RESET}"]
@@ -4211,6 +4211,28 @@ def view_mail(message_id):
     return ""
 
 
+def open_cleanup(sender=""):
+    """x: the Inbox by sender, for deleting in bulk (bin/mausi-mail-cleanup), in
+    a kitty overlay; on a mail it starts with that sender's mails."""
+    script = os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), "bin", "mausi-mail-cleanup")
+    render = ["--render", shlex.join(RENDER_CMD)] if RENDER_CMD else []
+    r = subprocess.run(["kitty", "@", "launch", "--type=overlay", "--title", "mail cleanup", script, *render,
+                        *([f"--sender={sender}"] if sender else []), "--", *MAIL_CMD],
+                       capture_output=True, text=True)
+    window = r.stdout.strip()
+    if r.returncode != 0 or not window.isdigit():
+        return f"couldn't open the cleanup: {(r.stderr or r.stdout).strip()[:80]}"
+
+    def wait():
+        while subprocess.run(["kitty", "@", "ls", "--match", f"id:{window}"], capture_output=True).returncode == 0:
+            time.sleep(1)
+        refresh_mail()
+        if ctx:
+            ctx.refresh("mail_sync")
+    threading.Thread(target=wait, daemon=True).start()
+    return ""
+
+
 def refresh_mail():
     """Fetch the Inbox and every [sections] mail folder again."""
     if ctx:
@@ -4445,6 +4467,8 @@ On the selected row
   s               shell: in the task's folder, or in the container / pod
   e               edit: the task's TASK.md, a snippet or a quick note
   A               on a mail: archive it (the mail server's Archive folder)
+  x               mail cleanup: the Inbox by sender, to delete in bulk ·
+                  on a mail: everything from its sender, in every folder
   s               in an open mail: save it as a PDF, with its attachments
   l               in an open mail: its trusted links (verified sender, own
                   site, [mail] link_sites); a number opens one
@@ -4880,6 +4904,9 @@ def _process_key(ui, key, wakes):
         elif key == "A":
             ui.mailbox = None
             ui.say(archive_mail_in_background(ui, wakes, mb["id"], mb["subject"]) or "", 2)
+        elif key == "x":
+            ui.mailbox = None
+            ui.say(open_cleanup(mb["action"].get("from_addr", "")), 3)
         elif key == "f":
             ui.mailbox = None
             ui.say(perform(mb["action"], "full") or "", 2)
@@ -5151,6 +5178,8 @@ def handle(ui, key, wakes):
             ui.say("e works on a task, snippet or quick note", 2)
     elif key == "!":
         editor_open(ui)
+    elif key == "x" and MAIL_VIEWER:
+        ui.say(open_cleanup((ui.action() or {}).get("from_addr", "")), 3)
     elif key == "z":
         ui.toggle_zoom()
     elif key == "s":

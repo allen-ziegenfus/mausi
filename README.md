@@ -201,6 +201,11 @@ Each of these is off until you configure it:
   top `Authentication-Results` header (`H` shows it), such as `mx.example.com`.
   `[mail] link_sites = ["example.com"]` trusts more sites, such as a company's
   second domain.
+  `x` (or `mausi mail cleanup`) lists the Inbox by sender, from the local copy
+  (`--maildir`), to move a sender's mails to the trash in one go; on a
+  mail it starts with that sender's mails, in every folder. People you've
+  written to are hidden, and starred mails and those whose subject looks like a
+  receipt, statement or contract are kept, unless you say otherwise.
   In the zoomed Mail section, Enter after `/` searches every folder on the
   server (the mail command's `--search WORDS`).
 - **`[mail] sync`**: a command the collector runs every 5 minutes (and after

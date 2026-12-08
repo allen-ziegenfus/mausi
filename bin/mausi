@@ -29,6 +29,7 @@
                              # (add --json to inbox/search for the raw JSON)
     mausi mail links ID [FOLDER] [--open N]  # its trusted links (verified sender,
                              # own site); --open N opens one in the browser
+    mausi mail cleanup       # the Inbox by sender, to delete in bulk (x in the dashboard)
     mausi setup              # offer the kitty, Claude Code and PATH setup that is
                              # missing (plain `mausi` offers it too, once)
 
@@ -213,6 +214,9 @@ def cmd_mail(args):
     as_json = "--json" in args
     args = [a for a in args if a != "--json"]
     what, rest = (args[0], args[1:]) if args else ("inbox", [])
+    if what == "cleanup":
+        render = cfg.get("mail", "render")
+        return subprocess.run([os.path.join(HERE, "mausi-mail-cleanup"), *(["--render", render] if render else []), "--", *cmd]).returncode
     number = None
     if what == "links" and "--open" in rest:
         i = rest.index("--open")
@@ -261,7 +265,7 @@ def cmd_mail(args):
     elif what == "inbox":
         r = subprocess.run(cmd, capture_output=True, text=True)
     else:
-        print("usage: mausi mail inbox | search WORDS | show MESSAGE-ID [FOLDER] | links MESSAGE-ID [FOLDER] [--open N]  [--json]", file=sys.stderr)
+        print("usage: mausi mail inbox | search WORDS | show MESSAGE-ID [FOLDER] | links MESSAGE-ID [FOLDER] [--open N] | cleanup  [--json]", file=sys.stderr)
         return 2
     if r.returncode != 0:
         sys.stderr.write(r.stderr)

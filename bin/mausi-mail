@@ -24,6 +24,10 @@ subject, recipients, hashed thread ids), so a mail already answered shows.
     mausi-mail ... --archive MESSAGE-ID  # move it to the archive folder (made if there's none)
     mausi-mail ... --search "WORDS"      # mails with all the words, in every folder but
                                          # the trash, spam, drafts (--all-folders: those too)
+    mausi-mail ... --senders             # the Inbox in --maildir by sender (for mausi-mail-cleanup)
+    mausi-mail ... --senders --also-from ADDRESS  # and that sender's mails in the other folders
+    mausi-mail ... --trash-from ADDRESS  # move that sender's Inbox mails whose Message-IDs are on
+                                         # stdin, one a line, to the trash; starred ones only with --starred
 
 With --local CMD, a local copy of the mail answers --search and --raw (kept
 up to date by something else, e.g. mausi's [mail] sync), when it's there;
@@ -518,6 +522,156 @@ def local_raw(command, message_id):
     return None
 
 
+# Subjects --senders marks "keep": a receipt, statement, tax form, ticket or contract.
+KEEP_SUBJECT = re.compile(
+    r"(?i)\b(receipts?|invoices?|statements?|tax(es)?|1099|1098|w-?2|refund(ed)?|order|purchase|payment|paid|booking|reservation"
+    r"|itinerary|e-?tickets?|tickets|warranty|contract|agreement|lease|policy|insurance|claim|certificate|licen[cs]e|serial|passwor[dt]"
+    r"|rechnung|quittung|beleg|steuer\w*|bestell\w*|zahlung\w*|buchung\w*|vertrag\w*|versicherung\w*|kontoauszug|mahnung|bescheid)\b")
+SENDERS_CACHE = os.path.join(os.path.dirname(CACHE), "senders.json")
+
+
+def maildir_files(box):
+    """(file, its name without the flags) of a Maildir folder's mails."""
+    for part in ("cur", "new"):
+        try:
+            for entry in os.scandir(os.path.join(box, part)):
+                if not entry.name.startswith("."):
+                    yield entry, entry.name.split(":2,")[0]
+        except FileNotFoundError:
+            pass
+
+
+def head_of(path):
+    with open(path, "rb") as f:
+        data = f.read(16384)
+        while b"\n\n" not in data and b"\r\n\r\n" not in data and len(data) < 1 << 20:
+            more = f.read(65536)
+            if not more:
+                break
+            data += more
+    return email.message_from_bytes(re.split(rb"\r?\n\r?\n", data, maxsplit=1)[0])
+
+
+def header_row(entry):
+    """What --senders keeps of a mail's headers."""
+    msg = head_of(entry.path)
+    name, addr = email.utils.parseaddr(text(str(msg.get("From") or "")))
+    reply = [x[1].lower() for x in email.utils.getaddresses([text(str(msg.get("Reply-To") or ""))]) if x[1]]
+    return {"id": mail_id(msg), "addr": addr.lower(), "name": name or addr, "reply": reply,
+            "date": mail_date(msg, b"").strftime("%Y-%m-%dT%H:%M"),
+            "subject": text(str(msg.get("Subject") or "")) or "(no subject)", "size": entry.stat().st_size,
+            "list": bool(msg.get("List-Id") or msg.get("List-Unsubscribe"))}
+
+
+def senders(maildir, also="", skip=SKIP_LOCAL):
+    """{"senders": [{"addr", "name", "written", "messages": [{"id", "date",
+    "subject", "size", "starred", "keep", "list"}]}]}: the Inbox of the local
+    copy (not its subfolders), newest mail first. written: I've sent that
+    address mail. With also (an address), its mails in the other folders too
+    (not skip's, nor Sent), as its "elsewhere", each with its "folder". Headers are kept in SENDERS_CACHE, as only new mails need reading."""
+    sent = next((os.path.join(maildir, n) for n in sorted(os.listdir(maildir))
+                 if re.fullmatch(r"(?i)sent( items| messages| mail)?|gesendet(e( objekte| elemente)?)?|envoy[ée]s", n)), None)
+    if not sent:  # nobody would be protected
+        raise SystemExit("no Sent folder in the local copy: can't tell whom you've written to")
+    try:
+        with open(SENDERS_CACHE) as f:
+            old = json.load(f)
+    except (OSError, ValueError):
+        old = {}
+    if old.get("version") != 1 or old.get("maildir") != maildir:
+        old = {"sent": {}, "inbox": {}}
+    new = {"version": 1, "maildir": maildir, "sent": {}, "inbox": {}, "other": old.get("other") or {}}
+    written = set()
+    for entry, key in maildir_files(sent):
+        to = old["sent"].get(key)
+        if to is None:
+            msg = head_of(entry.path)
+            to = sorted({x[1].lower() for x in email.utils.getaddresses(
+                [text(str(v)) for h in ("To", "Cc", "Bcc") for v in msg.get_all(h, [])]) if x[1]})
+        new["sent"][key] = to
+        written.update(to)
+    out = {}
+    for entry, key in maildir_files(os.path.join(maildir, "INBOX")):
+        m = old["inbox"].get(key)
+        if m is None:
+            m = header_row(entry)
+        new["inbox"][key] = m
+        if not m["id"] or not m["addr"]:
+            continue
+        s = out.setdefault(m["addr"], {"addr": m["addr"], "name": m["name"], "written": False, "messages": []})
+        s["written"] = s["written"] or m["addr"] in written or any(r in written for r in m["reply"])
+        s["messages"].append({**{k: m[k] for k in ("id", "date", "subject", "size", "list")},
+                              "starred": ":2," in entry.name and "F" in entry.name.rpartition(":2,")[2],
+                              "keep": bool(KEEP_SUBJECT.search(m["subject"]))})
+    if also:
+        new["other"], elsewhere, name = {}, [], also
+        skip_re = re.compile(rf"(?i)(^|/)({skip})(/|$)")
+        for box, dirs, _ in os.walk(maildir):
+            folder = os.path.relpath(box, maildir)
+            if "cur" not in dirs or folder == "INBOX" or box == sent or skip_re.search(folder):
+                continue
+            for entry, key in maildir_files(box):
+                m = new["other"][f"{folder}/{key}"] = (old.get("other") or {}).get(f"{folder}/{key}") or header_row(entry)
+                if m["addr"] == also and m["id"]:
+                    name = m["name"]
+                    elsewhere.append({**{k: m[k] for k in ("id", "date", "subject", "size", "list")},
+                                      "starred": False, "keep": False, "folder": folder.replace("INBOX/", "", 1)})
+        if elsewhere:
+            s = out.setdefault(also, {"addr": also, "name": name, "written": also in written, "messages": []})
+            s["elsewhere"] = elsewhere
+    for s in out.values():
+        s["messages"].sort(key=lambda m: m["date"], reverse=True)
+    os.makedirs(os.path.dirname(SENDERS_CACHE), mode=0o700, exist_ok=True)
+    fd = os.open(SENDERS_CACHE + ".part", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        json.dump(new, f)
+    os.replace(SENDERS_CACHE + ".part", SENDERS_CACHE)
+    return {"senders": list(out.values())}
+
+
+def trash_from(imap, address, wanted, starred=False):
+    """Move the Inbox mails from address whose id is in wanted to the trash.
+    Sender, id and star are checked on the server's own copy of each mail."""
+    if not re.fullmatch(r"[^\s\x00-\x1f\x7f-\uffff\"\\()<>{}%*]+", address):
+        raise SystemExit(f"can't search for the address {address!r}")
+    trash = trash_folder(imap)
+    if imap.select("INBOX")[0] != "OK":
+        raise SystemExit("can't open the Inbox")
+    _, data = imap.uid("search", None, "FROM", f'"{address}"')
+    uids = data[0].split() if data and data[0] else []
+    found, kept, ids = [], 0, set()
+    for i in range(0, len(uids), 200):
+        _, rows = imap.uid("fetch", b",".join(uids[i:i + 200]),
+                           "(UID FLAGS BODY.PEEK[HEADER.FIELDS (FROM MESSAGE-ID X-ZM-MESSAGEID)])")
+        for n, row in enumerate(rows or []):
+            if not isinstance(row, tuple):
+                continue
+            # (FLAGS may come after the headers, in the next row)
+            meta = row[0] + (rows[n + 1] if n + 1 < len(rows) and isinstance(rows[n + 1], bytes) else b"")
+            uid, flags = re.search(rb"UID (\d+)", meta), re.search(rb"FLAGS \(([^)]*)\)", meta)
+            msg = email.message_from_bytes(row[1])
+            mid = mail_id(msg)
+            if not uid or not flags or mid not in wanted or email.utils.parseaddr(text(str(msg.get("From") or "")))[1].lower() != address:
+                continue
+            ids.add(mid)
+            if b"\\Flagged" in flags.group(1) and not starred:
+                kept += 1
+            else:
+                found.append(uid.group(1))
+    moved, error = 0, ""
+    for i in range(0, len(found), 100):
+        batch = found[i:i + 100]
+        try:
+            typ, data = imap.uid("move", b",".join(batch), trash)
+        except (imaplib.IMAP4.error, OSError) as e:
+            typ, data = "NO", e
+        if typ != "OK":
+            error = f"stopped: {data}"[:200]
+            break
+        moved += len(batch)
+    return {"moved": moved, "starred": kept, "missing": len(wanted - ids), "error": error}
+
+
 def act(imap, a):
     """--raw / --delete / --archive: one mail, by its Message-ID, in any folder."""
     if a.raw:
@@ -556,6 +710,10 @@ def main():
     one.add_argument("--raw", metavar="MESSAGE-ID", help="print that mail whole (not marked read)")
     one.add_argument("--delete", metavar="MESSAGE-ID", help="move that mail to the trash folder")
     one.add_argument("--archive", metavar="MESSAGE-ID", help="move that mail to the archive folder")
+    one.add_argument("--senders", action="store_true", help="the Inbox in --maildir, by sender, as JSON")
+    one.add_argument("--trash-from", metavar="ADDRESS", help="move that sender's Inbox mails with the ids on stdin to the trash")
+    ap.add_argument("--also-from", metavar="ADDRESS", default="", help="--senders: that sender's mails in other folders too")
+    ap.add_argument("--starred", action="store_true", help="--trash-from: starred mails too")
     one.add_argument("--search", metavar="WORDS", help="every folder: mails with all the words (sender, subject, text)")
     ap.add_argument("--limit", type=int, default=50, help="most results for --search (default 50)")
     ap.add_argument("--local", default="", help="the local copy's command (see above): --search and --raw use it")
@@ -577,6 +735,11 @@ def main():
         return 0
     mine = {a.user.lower(), *(m.lower() for m in a.me)}
     maildir = os.path.realpath(os.path.expanduser(a.maildir)) if a.maildir else ""
+    if a.senders:
+        if not maildir or not os.path.isdir(maildir):
+            raise SystemExit("--senders needs the local copy of the mail (--maildir), and it isn't there")
+        print(json.dumps(senders(maildir, a.also_from.lower(), a.skip)))
+        return 0
     local_cmd = shlex.split(os.path.expanduser(a.local)) if a.local else []
     if local_ok(local_cmd, maildir) and (a.raw or a.search is not None):
         try:
@@ -611,6 +774,13 @@ def main():
                              ensure_ascii=False))
             return 0
         imap = connect()
+        if a.trash_from:
+            print(json.dumps(trash_from(imap, a.trash_from.lower(), {checked_id(i) for i in sys.stdin.read().split()}, a.starred)))
+            try:
+                imap.logout()
+            except (imaplib.IMAP4.error, OSError):  # the result counts
+                pass
+            return 0
         if a.raw or a.delete or a.archive:
             try:
                 return act(imap, a)

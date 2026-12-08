@@ -1,0 +1,266 @@
+#!/usr/bin/env python3
+"""mausi-mail-cleanup: the Inbox by sender, to move a sender's mails to the
+trash in one go. Python 3.9+, standard library only.
+
+    mausi-mail-cleanup [--render COMMAND] [--sender ADDRESS] -- MAIL-COMMAND...
+
+MAIL-COMMAND is mausi's [commands] mail; it must take --senders and
+--trash-from, as mausi-mail does. The dashboard opens this with x;
+on a mail with --sender, to start with that sender's mails, those in other
+folders included (to read: d only takes the ones in the Inbox).
+
+Senders you've written to are hidden (w shows them). Starred mails and those
+whose subject looks like a receipt, statement or contract are kept back,
+unless i in the delete question includes them.
+
+Keys: j/k or the wheel move, Space/b page, Enter look inside (then: open the
+mail), s sort by count or size, / filter, w people you've written to,
+d delete (asks), q or Esc back.
+"""
+import argparse
+import datetime
+import email
+import email.policy
+import importlib.machinery
+import importlib.util
+import json
+import os
+import subprocess
+import sys
+import unicodedata
+
+loader = importlib.machinery.SourceFileLoader(
+    "mausi_mail_view", os.path.join(os.path.dirname(os.path.realpath(__file__)), "mausi-mail-view"))
+view = importlib.util.module_from_spec(importlib.util.spec_from_loader("mausi_mail_view", loader))
+loader.exec_module(view)
+
+KEEP_DAYS = 30
+BOLD, DIM, YELLOW, REVERSE, RESET = "\033[1m", "\033[2m", "\033[1;33m", "\033[7m", "\033[0m"
+
+
+def fit(text, width):
+    """text cut or padded to width terminal cells."""
+    out, used = [], 0
+    for ch in view.clean(text).replace("\n", " ").replace("\t", " "):
+        if unicodedata.category(ch) in ("Cf", "Mn", "Me"):
+            continue
+        w = 2 if unicodedata.east_asian_width(ch) in "WF" else 1
+        if used + w > width:
+            break
+        out.append(ch)
+        used += w
+    return "".join(out) + " " * (width - used)
+
+
+def size(n):
+    return f"{n / 1e6:.1f} MB" if n >= 1e5 else f"{n / 1e3:.0f} KB"
+
+
+def choose(messages, older=False, everything=False):
+    """The mails a delete takes: all, or those older than KEEP_DAYS; without
+    the kept-back ones unless everything."""
+    cut = (datetime.datetime.now() - datetime.timedelta(days=KEEP_DAYS)).strftime("%Y-%m-%dT%H:%M")
+    return [m for m in messages if (not older or m["date"] < cut) and (everything or not (m["starred"] or m["keep"]))]
+
+
+class Cleanup:
+    def __init__(self, scr, senders, mail_cmd, render):
+        self.scr, self.senders, self.mail_cmd, self.render = scr, senders, mail_cmd, render
+        self.inside = None  # the sender whose mails are shown
+        self.at = {"senders": 0, "mails": 0}
+        self.by_size = self.written = False
+        self.filter, self.status, self.trashed = "", "", 0
+
+    def rows(self):
+        if self.inside:
+            return sorted(self.inside["messages"] + self.inside.get("elsewhere", []), key=lambda m: m["date"], reverse=True)
+        words = self.filter.lower().split()
+        shown = [s for s in self.senders if s["messages"] and (self.written or not s["written"])
+                 and all(w in f"{s['name']} {s['addr']}".lower() for w in words)]
+        return sorted(shown, key=lambda s: (-sum(m["size"] for m in s["messages"]) if self.by_size else 0,
+                                            -len(s["messages"]), s["addr"]))
+
+    def draw(self, question=None):
+        height, cols, _, _ = self.scr.size()
+        rows, where = self.rows(), "mails" if self.inside else "senders"
+        at = self.at[where] = max(0, min(self.at[where], len(rows) - 1))
+        body = max(1, height - 4)
+        top = max(0, min(at - body // 2, len(rows) - body))
+        if self.inside:
+            s = self.inside
+            title = f"{s['name']} <{s['addr']}>: {len(rows)} mails, {size(sum(m['size'] for m in rows))}"
+            if s.get("elsewhere"):
+                title += f" ({len(s['messages'])} in the Inbox)"
+            keys = "j/k move · Enter open · d delete this sender's Inbox mails · / find a sender · q all senders"
+        else:
+            title = f"Inbox by sender: {len(rows)} senders, {sum(len(s['messages']) for s in rows)} mails" + (
+                f" · /{self.filter}" if self.filter else "") + (f" · {self.trashed} moved to the trash" if self.trashed else "")
+            keys = (f"j/k move · Enter look inside · d delete · s by {'count' if self.by_size else 'size'} · / filter · "
+                    f"w {'hide' if self.written else 'show'} people you've written to · q close")
+        lines = [BOLD + fit(title, cols) + RESET, ""]
+        for n, r in enumerate(rows[top:top + body], top):
+            if self.inside:
+                mark = "★ kept " if r["starred"] else "  kept " if r["keep"] else "       "
+                line = f" {r['date'][:10]}  {size(r['size']):>9}  {mark} {'[' + r['folder'] + '] ' if r.get('folder') else ''}{r['subject']}"
+            else:
+                line = (f" {len(r['messages']):>5}  {size(sum(m['size'] for m in r['messages'])):>9}  {r['messages'][0]['date'][:10]}  "
+                        f"{'✎ ' if r['written'] else '  '}{r['name']}  <{r['addr']}>")
+            lines.append((REVERSE if n == at else "") + fit(line, cols) + RESET)
+        if not rows:
+            lines.append(f"{DIM} nothing here{RESET}")
+        lines += [""] * (height - 1 - len(lines))
+        last = f"{YELLOW}{fit(' ' + (question or self.status), cols - 1)}{RESET}" if question or self.status else DIM + fit(" " + keys, cols - 1) + RESET
+        self.scr.write("\033[H" + "\r\n".join("\033[2K" + l for l in lines + [last]))
+        self.status = ""
+
+    def delete(self, s):
+        if not s["messages"]:
+            self.status = "none of these are in the Inbox, and d only deletes there (Enter opens one; d there deletes it)"
+            return
+        older, everything = None, False
+        while older is None:
+            every, old = choose(s["messages"], False, everything), choose(s["messages"], True, everything)
+            back = len(s["messages"]) - len(choose(s["messages"]))
+            extra = f" · i {'leave out' if everything else 'include'} the {back} kept back" if back else ""
+            if len(old) in (0, len(every)):  # the same mails, or none: one choice
+                what = f"a all {len(every)} ({'all' if old else 'none'} older than {KEEP_DAYS} days)"
+            else:
+                what = f"a all {len(every)} · o only the {len(old)} older than {KEEP_DAYS} days"
+            self.draw(f"{s['name'][:40]}: {what}{extra} · Esc cancel")
+            k = self.scr.key()
+            if k == "o" and len(old) in (0, len(every)):
+                continue
+            if k == "i" and back:
+                everything = not everything
+            elif k in ("a", "o"):
+                older = k == "o"
+            elif k in ("\033", "q", "n"):
+                return
+        chosen = choose(s["messages"], older, everything)
+        if not chosen:
+            self.status = "nothing to delete there"
+            return
+        self.draw(f"Move {len(chosen)} mails from {s['addr']} to the trash? y/n")
+        if self.scr.key() not in ("y", "Y"):
+            self.status = "cancelled"
+            return
+        self.draw("moving them …")
+        offer = self.offer(next((m for m in chosen if m["list"]), None))
+        r = subprocess.run(self.mail_cmd + [f"--trash-from={s['addr']}"] + (["--starred"] if everything else []),
+                           input="\n".join(m["id"] for m in chosen), capture_output=True, text=True)
+        try:
+            done = json.loads(r.stdout)
+        except ValueError:
+            self.status = f"it may not have worked: {(r.stderr.strip().splitlines() or ['no answer'])[-1][:100]}"
+            return
+        self.trashed += done["moved"]
+        self.status = f"{done['moved']} moved to the trash" + "".join(
+            f" · {done[k]} {what}" for k, what in (("starred", "starred, kept"), ("missing", "not found in the Inbox")) if done[k])
+        if done["error"]:
+            self.status += f" · {done['error']}"
+            return  # some are still there: the list stays as it was
+        gone = {m["id"] for m in chosen}
+        s["messages"] = [m for m in s["messages"] if m["id"] not in gone]
+        if not s["messages"] and not s.get("elsewhere"):
+            self.inside = None
+        if offer and done["moved"]:
+            said = self.status
+            self.draw(f"{said}. {view.unsubscribe_question(offer).replace('Deleted. ', '')} y/n")
+            if self.scr.key() in ("y", "Y"):
+                self.draw("unsubscribing …")
+                said += " · " + view.unsubscribe(offer, view.open_url)
+            self.status = said
+
+    def offer(self, m):
+        """The unsubscribe link of the newest list mail, read before it's moved."""
+        if not m:
+            return None
+        try:
+            r = subprocess.run(self.mail_cmd + [f"--raw={m['id']}"], capture_output=True, timeout=30)
+            return view.unsubscribe_offer(email.message_from_bytes(r.stdout, policy=email.policy.compat32))
+        except Exception:  # noqa: BLE001 - the delete still counts
+            return None
+
+    def open_mail(self, m):
+        viewer = os.path.join(os.path.dirname(os.path.realpath(__file__)), "mausi-mail-view")
+        self.scr.__exit__()
+        try:
+            subprocess.run([viewer, *(["--render", self.render] if self.render else []), f"--id={m['id']}", "--", *self.mail_cmd])
+        finally:
+            self.scr.__enter__()
+
+    def ask_filter(self):
+        while True:
+            self.draw(f"/{self.filter}█")
+            k = self.scr.key()
+            if k in ("\n", "\r"):
+                return
+            if k == "\033":
+                self.filter = ""
+                return
+            if k in ("\x7f", "\b"):
+                self.filter = self.filter[:-1]
+            elif len(k) == 1 and k.isprintable():
+                self.filter += k
+            self.at["senders"] = 0
+
+    def run(self):
+        while True:
+            self.draw()
+            k, rows, where = self.scr.key(), self.rows(), "mails" if self.inside else "senders"
+            page = max(1, self.scr.size()[0] - 6)
+            step = {"j": 1, "down": 1, "k": -1, "up": -1, " ": page, "pgdn": page, "b": -page, "pgup": -page,
+                    "g": -len(rows), "G": len(rows)}.get(k)
+            row = rows[self.at[where]] if rows else None
+            if step:
+                self.at[where] += step
+            elif k in ("q", "\033"):
+                if self.inside:
+                    self.inside = None
+                elif self.filter and k == "\033":
+                    self.filter = ""
+                else:
+                    return
+            elif k in ("\n", "\r") and row:
+                if self.inside:
+                    self.open_mail(row)
+                else:
+                    self.inside, self.at["mails"] = row, 0
+            elif k == "d" and row:
+                self.delete(self.inside or row)
+            elif not self.inside and k == "s":
+                self.by_size, self.at["senders"] = not self.by_size, 0
+            elif not self.inside and k == "w":
+                self.written, self.at["senders"] = not self.written, 0
+            elif k == "/":
+                self.inside = None
+                self.ask_filter()
+
+
+def main():
+    argv = sys.argv[1:]
+    if "--" not in argv:
+        sys.exit(__doc__)
+    i = argv.index("--")
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--render", default="", help="the render command (mausi's [mail] render)")
+    ap.add_argument("--sender", default="", help="start with this address's mails")
+    a = ap.parse_args(argv[:i])
+    mail_cmd = argv[i + 1:]
+    print("reading the Inbox … (the first time takes a while)", flush=True)
+    r = subprocess.run(mail_cmd + ["--senders"] + ([f"--also-from={a.sender}"] if a.sender else []), capture_output=True, text=True)
+    if r.returncode != 0:
+        print(f"couldn't read it: {r.stderr.strip()[-300:]}\n\nEnter closes this.")
+        sys.stdin.readline()
+        return 1
+    with view.Screen() as scr:
+        screen = Cleanup(scr, json.loads(r.stdout)["senders"], mail_cmd, a.render)
+        if a.sender:
+            screen.inside = next((s for s in screen.senders if s["addr"] == a.sender.lower()), None)
+            screen.status = "" if screen.inside else f"nothing found from {a.sender}"
+        screen.run()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
