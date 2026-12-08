@@ -45,7 +45,9 @@ import subprocess
 import sys
 import tempfile
 import termios
+import textwrap
 import tty
+import unicodedata
 
 WIDTH = 820  # CSS pixels the mail is laid out in
 KITTY_MAX = 9990  # kitty refuses images taller (or wider) than 10000 pixels: the renderer's limit
@@ -260,6 +262,28 @@ def render(command, page, workdir, network=False):
     return png, w, h
 
 
+IMAGE_Z = -(1 << 30) - 1  # kitty: below cells with a background color, so ask_box covers the mail's image
+
+
+def ask_box(question, rows, cols, keys="y yes · any other key: no"):
+    """Escapes drawing the question in a box mid-screen."""
+    def cells(s):
+        return sum(0 if unicodedata.combining(c) else 2 if unicodedata.east_asian_width(c) in "WF" else 1 for c in s)
+    width = max(20, min(66, cols - 4))
+    lines = textwrap.wrap(question, width - 6)
+    lines += [""] * (4 - len(lines))  # the same size for short ones, so one box covers the last
+    top, left = max(1, (rows - len(lines) - 4) // 2), max(1, (cols - width) // 2 + 1)
+    color, edge = "\033[0;48;5;236;38;5;255m", "\033[0;1;48;5;236;38;5;220m"
+    out = [f"\033[{top};{left}H{edge}╭{'─' * (width - 2)}╮"]
+    for i, line in enumerate(["", *lines, keys], 1):
+        while cells(line) > width - 6:
+            line = line[:-1]
+        out.append(f"\033[{top + i};{left}H{edge}│{color}{' ' * (width - 2)}{edge}│"
+                   f"\033[{top + i};{left + 3}H{color}{line}")
+    out.append(f"\033[{top + len(lines) + 3};{left}H{edge}╰{'─' * (width - 2)}╯\033[0m")
+    return "".join(out)
+
+
 class Screen:
     def __init__(self):
         self.fd = sys.stdin.fileno()
@@ -334,7 +358,7 @@ def view(scr, msg, image, text, actions):
             slice_h = min(h - y, int(body_rows * per_row))
             shown = max(1, int(slice_h / per_row + 0.999))
             out.append(f"\033[{len(head) + 2};{left + 1}H\033_Ga=d,d=i,i={IMAGE_ID},q=2\033\\"
-                       f"\033_Ga=p,i={IMAGE_ID},x=0,y={y},w={w},h={slice_h},c={img_cols},r={shown},C=1,q=2\033\\")
+                       f"\033_Ga=p,i={IMAGE_ID},x=0,y={y},w={w},h={slice_h},c={img_cols},r={shown},z={IMAGE_Z},C=1,q=2\033\\")
         else:
             lines = [l for para in text.splitlines() for l in (wrap(para, cols) or [""])]
             total = len(lines)
@@ -387,16 +411,18 @@ def view(scr, msg, image, text, actions):
             actions["open"]()
             status = "  opened in the browser"
         elif k == "d":
-            scr.write(f"\033[{rows};1H\033[2K\033[1;33m Delete this mail (move it to the trash)? y/n \033[0m")
+            subject = header(msg, "Subject") or "(no subject)"
+            scr.write(ask_box(f"Delete the mail (move it to the trash): {subject[:70]}?", rows, cols))
             if scr.key() in ("y", "Y"):
+                scr.write(ask_box("deleting…", rows, cols, ""))
                 ok, said = actions["delete"]()
-                scr.write(f"\033[{rows};1H\033[2K {said}")
+                scr.write(ask_box(said, rows, cols, "" if ok else "any key: back to the mail"))
                 if ok and actions.get("unsubscribe"):
                     offer = actions["unsubscribe"]
-                    scr.write(f"\033[{rows};1H\033[2K\033[1;33m {unsubscribe_question(offer)} y/n \033[0m")
+                    scr.write(ask_box(unsubscribe_question(offer), rows, cols))
                     if scr.key() in ("y", "Y"):
-                        scr.write(f"\033[{rows};1H\033[2K\033[2m unsubscribing…\033[0m")
-                        scr.write(f"\033[{rows};1H\033[2K {unsubscribe(offer, open_url)}")
+                        scr.write(ask_box("unsubscribing…", rows, cols, ""))
+                        scr.write(ask_box(unsubscribe(offer, open_url), rows, cols, ""))
                         select.select([scr.fd], [], [], 1.5)
                     return
                 if ok:

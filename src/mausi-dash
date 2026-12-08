@@ -3263,7 +3263,9 @@ class Ui:
         self.split = 0     # last screen column of the left view when side by side, else 0
         self.flash = None  # (message, until) shown in the key line
         self.prompt = None  # {"label", "text", "done": fn(text)} — a one-line input
-        self.confirm = None  # (question, fn) — y runs fn, anything else cancels
+        self.confirm = None  # (question, fn) — y runs fn, anything else cancels; (…, True): asked in a box (mail)
+        self.mail_at = {}  # view -> the selected mail's id, kept selected when mail comes in above it
+        self.mail_list = None  # what the zoomed list was last filled with (section, filter, search)
         self.editor = None  # ! : {"full", "orig", "col", "row": [n, n]} while the layout editor is open
 
     def say(self, message, secs=4):
@@ -3535,6 +3537,19 @@ class Ui:
             self.selected[4] = self.offset[4] = 0
         self.lines[4] = task_view_lines("detail_lines", rows, task_id, width - 2)
 
+    def note_mail(self, v):
+        """Remember the mail under the cursor, before view v's lines are replaced."""
+        line = self.selected_line(v)
+        if line is not None:  # (an empty list, e.g. a failed fetch: still the mail from before)
+            self.mail_at[v] = self.lines[v][line][1].get("message_id")
+
+    def follow_mail(self, v):
+        """Back onto that mail in the new lines, if it's still there."""
+        mid = self.mail_at.get(v)
+        at = [n for n, a in enumerate(a for _, a in self.lines[v] if a) if mid and a.get("message_id") == mid]
+        if at:  # (a mail can be in two sections: the nearest)
+            self.selected[v] = min(at, key=lambda n: abs(n - self.selected[v]))
+
     def column(self, v, width, height, focused):
         """Render view v as exactly height lines of exactly width cells."""
         lines = self.lines[v]
@@ -3570,16 +3585,30 @@ class Ui:
         if self.zoom:
             # A search in Notifications looks through the whole capture log.
             history = self.zoom == "notifications" and bool(self.query())
+            shown = (self.zoom, self.query(), id(mail_search))
+            if shown == self.mail_list:
+                self.note_mail(2)
+            else:  # another list: its cursor starts where it was put
+                self.mail_list = shown
+                self.mail_at.pop(2, None)
             self.lines[2] = search_lines(section_lines(self.zoom, rows, True, width - 2, history), self.query())
             if self.keep is not None:
                 actionable = [a for _, a in self.lines[2] if a]
                 if self.keep in actionable:
                     self.selected[2] = actionable.index(self.keep)
                 self.keep = None
+            else:
+                self.follow_mail(2)
         elif self.tasks:
             self.draw_tasks_lines(rows, width if not two else (width - 3) // 2)
         else:
+            for v in (0, 1):
+                self.note_mail(v)
             self.lines[:2] = [view_lines(name, rows) for name in VIEWS]
+            for v in (0, 1):
+                self.follow_mail(v)
+        if not self.zoom:
+            self.mail_list = None
         return two
 
     def status(self, two):
@@ -3684,7 +3713,9 @@ class Ui:
         elif self.popup:
             row, col, box = self.popup_box(width, height)
             overlay = "".join(f"\033[{row + i + 1};{col + 1}H{line}" for i, line in enumerate(box))
-        if self.prompt or self.confirm:
+        if self.confirm and len(self.confirm) > 2 and not self.prompt:
+            overlay += viewer_module().ask_box(self.confirm[0], height, width)
+        elif self.prompt or self.confirm:
             ask = (f"{self.prompt['label']} {self.prompt['text']}█" if self.prompt
                    else f"{self.confirm[0]} [y/N]")
             overlay += f"\033[{height};1H\033[7m{fit(' ' + ask, width)}\033[0m"
@@ -3997,19 +4028,14 @@ def place_png(png, top_row, left_col, rows, width, scroll=0):
     left = left_col + (width - cols) // 2
     return (f"\033_Ga=t,f=100,t=f,i={PREVIEW_IMAGE},q=2;{base64.b64encode(path.encode()).decode()}\033\\"
             f"\033[{top_row};{left + 1}H\033_Ga=p,i={PREVIEW_IMAGE},x=0,y={y},w={w},"
-            f"h={max(1, min(h - y, int(shown * per_row)))},c={cols},r={shown},C=1,q=2\033\\"), total
+            f"h={max(1, min(h - y, int(shown * per_row)))},c={cols},r={shown},z={viewer_module().IMAGE_Z},C=1,q=2\033\\"), total
 
 
 def mail_preview(message_id, top_row, rows, width, scroll=0):
-    """The zoomed Mail section's bottom half: the selected mail, rendered if
-    it's a designed mail, else its text; from scroll rows down. Returns
-    (escapes, rows the whole of it takes)."""
-    kind, what = mail_view(message_id, mail_html(message_id))
-    if kind == "png":
-        return place_png(what, top_row, 2, rows, width - 4, scroll)
-    info = _mail_info.get(message_id)
-    if kind in ("busy", "failed") and info:
-        kind, what = "text", info["text"]  # while it renders (or if it can't)
+    """The zoomed Mail section's bottom half: the selected mail's text (Enter
+    shows it rendered), from scroll rows down. Returns (escapes, rows the
+    whole of it takes)."""
+    kind, what = mail_view(message_id)
     if kind != "text":
         return f"\033[{top_row};3H{DIM}{'no preview' if kind == 'failed' else 'loading…'}{RESET}", 0
     lines = wrap_text(what, max(20, min(width - 4, 110)))
@@ -4115,7 +4141,7 @@ def delete_mail_in_background(ui, wakes, message_id, subject):
         ui.say(said, 4)
         if deleted and offer and not (ui.confirm or ui.prompt):
             ui.confirm = (viewer_module().unsubscribe_question(offer),
-                          lambda: unsubscribe_in_background(ui, wakes, offer))
+                          lambda: unsubscribe_in_background(ui, wakes, offer), True)
         wakes[1].set()
     threading.Thread(target=run, daemon=True).start()
     wakes[1].set()
@@ -4581,7 +4607,7 @@ def process_key(ui, key, wakes):
 
 def _process_key(ui, key, wakes):
     if ui.confirm:
-        question, fn = ui.confirm
+        fn = ui.confirm[1]
         ui.confirm = None
         if key in ("y", "Y"):
             said = fn()
@@ -4664,7 +4690,7 @@ def _process_key(ui, key, wakes):
             def gone():
                 ui.mailbox = None
                 return delete_mail_in_background(ui, wakes, mid, subject)
-            ui.confirm = (f"Delete the mail (move it to the trash): {subject[:70]}?", gone)
+            ui.confirm = (f"Delete the mail (move it to the trash): {subject[:70]}?", gone, True)
         elif key in ("\033", "q"):
             ui.mailbox = None
         return False
@@ -4948,7 +4974,7 @@ def handle(ui, key, wakes):
                 ui.say(f"{SECTION_TITLES.get(key, key)} has no done command ([sections.{key}] done)", 3)
         elif action and action.get("message_id") and MAIL_VIEWER:
             mid, subject = action["message_id"], action.get("subject", "")
-            ui.confirm = (f"Delete the mail (move it to the trash): {subject[:70]}?", lambda: delete_mail_in_background(ui, wakes, mid, subject))
+            ui.confirm = (f"Delete the mail (move it to the trash): {subject[:70]}?", lambda: delete_mail_in_background(ui, wakes, mid, subject), True)
         else:
             ui.say("d works on a Needs-you item, task, reminder, mail, notification, snippet or quick note", 2)
     elif key == "D":
