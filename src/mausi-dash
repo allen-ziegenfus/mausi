@@ -1842,6 +1842,30 @@ def next_meet():
     return None
 
 
+def meeting_action(e, when):
+    """A calendar row's action. With attendees, Enter first shows them in the
+    details box ("peek"); Enter there joins."""
+    people = e.get("attendees") or []
+    text = e["title"] + (f"\n\nAttendees ({len(people)}):\n" + "\n".join(f"  {p}" for p in people) if people else "")
+    action = {"detail": (when + (f" · {e['location']}" if e.get("location") else ""), text)}
+    if people:
+        action["peek"] = True
+    if e.get("meet"):
+        action["open"] = e["meet"]
+    return action
+
+
+def triage_meeting(item):
+    """Today's calendar event a Needs-you item is about, if its ref or title names one."""
+    if item.get("source") != "calendar":
+        return None
+    named = f"{item.get('ref') or ''}\n{item.get('title') or ''}"
+    with lock:
+        events = meetings["events"]
+    found = [e for e in events if not e["allday"] and e["title"] and e["title"] in named]
+    return max(found, key=lambda e: len(e["title"])) if found else None
+
+
 def meeting_extra(e):
     bits = [e["calendar"]] + ([e["location"]] if e.get("location") else []) \
         + ([e["meet"]] if e.get("meet") and e["meet"] not in (e.get("location") or "") else [])
@@ -2263,6 +2287,12 @@ def needs_lines(detail=False, width=None):
         if key:
             action["ticket"] = key.group(0)
         action["triage_item"] = item
+        event = triage_meeting(item)
+        if event:  # a meeting: its attendees and Meet link too
+            more = meeting_action(event, "")
+            action["detail"] = (action["detail"][0], action["detail"][1] + "\n\n" + more["detail"][1])
+            action["peek"] = more.get("peek")
+            action["open"] = action["open"] or more.get("open")
         # From an earlier run: when it first came up.
         first = item.get("first", t.get("at", 0))
         since = f"  {DIM}· since {time.strftime('%a %H:%M', time.localtime(first))}{RESET}" if first < t.get("at", 0) else ""
@@ -2271,6 +2301,27 @@ def needs_lines(detail=False, width=None):
             lines.append((f"      {DIM}{item.get('source')} · {ref}{RESET}", None))
     if not items:
         lines.append((f"  {DIM}nothing needs you{' (d marked the rest done)' if hidden else ''}{RESET}", None))
+    return lines
+
+
+def links_lines(detail=False, width=None):
+    """Links: the ones worth opening that triage found in new mail (a
+    statement, a bill, a document). Nothing at all when there are none."""
+    entry = ctx.get("triage") if ctx else None
+    links = context.open_links((entry or {}).get("data"))
+    if not links and not detail:
+        return []
+    lines = [(f"{BOLD}Links{RESET} {DIM}(from mail · Enter opens · d when done){RESET}", None)]
+    for l in links:
+        # (no address in detail: c hands that text to Claude)
+        lines.append((f"  {CYAN}↗{RESET} {l['title']}  {DIM}{l['host']} · {l['date'][5:10]}{RESET}",
+                      {"open": l["url"], "mail_link": l,
+                       "task_seed": {"title": l["title"], "source": "mail",
+                                     "context": [f"From mail, {l['from']}, {l['date'].replace('T', ' ')}: {l['subject']}"]},
+                       "detail": (f"{l['from']} · {l['date'].replace('T', ' ')}",
+                                  f"{l['title']}\n\n{l['subject']}\n\n{l['label']} ({l['host']})")}))
+    if not links:
+        lines.append((f"  {DIM}none{RESET}", None))
     return lines
 
 
@@ -2424,9 +2475,7 @@ def day_event_lines(day):
     lines = [(f"  {RED}{day['error']}{RESET}", None)] if day.get("error") else []
     for e in events:
         span = "all day    " if e["allday"] else f"{e['start'][11:16]}–{e['end'][11:16]}"
-        action = {"detail": (span + (f" · {e['location']}" if e.get("location") else ""), e["title"])}
-        if e.get("meet"):
-            action["open"] = e["meet"]
+        action = meeting_action(e, span)
         dim = e["allday"] or not is_meeting(e)
         lines.append((f"  {DIM if dim else ''}{span}  {e['title']}"
                       + ("  · personal" if not e["allday"] and not is_meeting(e) else "") + RESET, action))
@@ -2529,10 +2578,7 @@ def meeting_lines(detail=False, width=None):
     first = len(lines)
     upcoming = None
     for e in data["events"]:
-        action = {"detail": (f"{e['start'][11:16]}–{e['end'][11:16]}"
-                             + (f" · {e['location']}" if e.get("location") else ""), e["title"])}
-        if e.get("meet"):
-            action["open"] = e["meet"]
+        action = meeting_action(e, f"{e['start'][11:16]}–{e['end'][11:16]}")
         if e["allday"]:
             lines.append((f"  {DIM}all day{RESET}      {e['title']}", None))
             continue
@@ -2562,9 +2608,7 @@ def meeting_lines(detail=False, width=None):
         e = next((e for e in later.get("events", []) if not e.get("allday")), None)
         if e:
             span = f"{e['start'][11:16]}–{e['end'][11:16]}"
-            action = {"detail": ("tomorrow " + span + (f" · {e['location']}" if e.get("location") else ""), e["title"])}
-            if e.get("meet"):
-                action["open"] = e["meet"]
+            action = meeting_action(e, "tomorrow " + span)
             lines.append((f"  {DIM}tomorrow {span}  {e['title']}{RESET}", action))
     if detail and not grid:  # narrow: the week ahead as a list, each day's weather and events
         for date, day in ahead:
@@ -2962,6 +3006,8 @@ def _section_lines(name, rows, detail=False, width=None, history=False):
         return meeting_lines(detail, width)
     if name == "needs":
         return needs_lines(detail, width)
+    if name == "links":
+        return links_lines(detail, width)
     if name == "standup":
         return standup_lines(detail, width)
     if name == "sessions":
@@ -3007,7 +3053,7 @@ def _section_lines(name, rows, detail=False, width=None, history=False):
     return []
 
 
-DEFAULT_LAYOUT = {"Now": ("you", "today", "standup", "needs", "reminders", "sessions", "projects", "pinned", "tasks", "docker", "kube"),
+DEFAULT_LAYOUT = {"Now": ("you", "today", "standup", "needs", "links", "reminders", "sessions", "projects", "pinned", "tasks", "docker", "kube"),
                   "Work": ("slack", "notifications", "mail", "notes", "prs", "boards", "jira", "jira_created", "recent")}
 assert set(DEFAULT_LAYOUT["Now"] + DEFAULT_LAYOUT["Work"]) == cfg.BUILTIN_SECTIONS
 _CLASHES = [k for k in CUSTOM if k in cfg.BUILTIN_SECTIONS]
@@ -3020,6 +3066,7 @@ _SOURCE = {"today": bool(cfg.get("commands", "calendar")), "mail": bool(cfg.get(
            "reminders": bool(REMINDERS_CMD), "projects": bool(cfg.config().get("projects")),
            "prs": cfg.BOARD, "boards": cfg.BOARD, "jira": cfg.BOARD, "jira_created": cfg.BOARD, "recent": cfg.BOARD,
            "needs": bool(cfg.get("triage", "enabled")),
+           "links": bool(cfg.get("triage", "enabled") and MAIL_CMD),
            "standup": bool(cfg.get("standup", "enabled")) and cfg.BOARD,
            "slack": os.path.exists(NOTIFICATIONS) or bool(cfg.get("notifications", "capture")),
            "notifications": os.path.exists(NOTIFICATIONS) or bool(cfg.get("notifications", "capture")),
@@ -3114,7 +3161,7 @@ LAYOUT, LAYOUT_PROBLEMS = load_layout()
 apply_layout(LAYOUT)
 LAYOUT_PROBLEMS += [f"[sections.{k}]: {k} is a built-in section; pick another name" for k in _CLASHES]
 LAYOUT_PROBLEMS += list(dict.fromkeys(cfg.SECTION_PROBLEMS))  # the collector may have read [sections] too
-SECTION_TITLES = {"you": "You", "today": "Today", "standup": "Standup", "needs": "Needs you", "reminders": "Reminders", "projects": "Projects", "sessions": "Sessions", "docker": "Docker", "kube": "Kubernetes",
+SECTION_TITLES = {"you": "You", "today": "Today", "standup": "Standup", "needs": "Needs you", "links": "Links", "reminders": "Reminders", "projects": "Projects", "sessions": "Sessions", "docker": "Docker", "kube": "Kubernetes",
                   "notifications": "Notifications", "slack": "Slack", "mail": "Mail", "notes": "Notes", "prs": "PRs", "boards": "Boards", "jira": "Jira: assigned to me", "jira_created": "Jira: created by me", "recent": "Recently closed", "tasks": "Tasks",
                   "pinned": "Now (pinned tasks)"}
 SECTION_TITLES.update({k: c["title"] for k, c in CUSTOM.items() if k not in SECTION_TITLES})
@@ -3433,7 +3480,8 @@ class Ui:
         inner_w, inner_h = box_w - 4, box_h - 3 - len(heads)
         mb["page"] = max(1, inner_h - 2)  # space/b: a page, with 2 lines over from the last
         title = clip(f"{BOLD}{mb['subject']}{RESET}{CYAN}", box_w - 8)
-        keys = ("j/k ↑↓ space scroll · d delete · s save · " + ("H mail · " if mb.get("raw") else "H headers · ") + ("" if mb["net"] or not RENDER_CMD else "i images · ")
+        keys = ("j/k ↑↓ space scroll · d delete · A archive · s save PDF · " + ("H mail · " if mb.get("raw") else "H headers · ")
+                + ("1-9 open link · l mail · " if mb.get("links") else "l links · ") + ("" if mb["net"] or not RENDER_CMD else "i images · ")
                 + "o browser · f full screen · q close")
         out = [f"\033[{row};{col + 1}H{CYAN}╭─ {title} " + "─" * max(0, box_w - 5 - visible_len(title)) + f"╮{RESET}"]
         for i, (name, value) in enumerate(heads):
@@ -3455,6 +3503,8 @@ class Ui:
             self.say(save_mail(mb, kind, what), 4)
         if mb.get("raw"):  # H: every header as it came, in place of the mail
             kind, what = ("text", info["raw_headers"]) if info.get("raw_headers") else ("busy", None)
+        elif mb.get("links"):  # l: its trusted links, numbered
+            kind, what = ("text", viewer_module().links_text(info["links"])) if info.get("links") else ("busy", None)
         seq = ""
         if kind == "text":
             lines = wrap_text(what, min(inner_w, 110))
@@ -3644,7 +3694,7 @@ class Ui:
         elif _deleting:
             subjects = list(_deleting.values())
             more = f" (+{len(subjects) - 1} more)" if len(subjects) > 1 else ""
-            keyline = f"{YELLOW}⏳ deleting: {subjects[0][:60]}{more}…{RESET}"
+            keyline = f"{YELLOW}⏳ moving: {subjects[0][:60]}{more}…{RESET}"
         else:
             keyline = f"{DIM}{keys}{RESET}"
         return tabs, keyline
@@ -3936,7 +3986,12 @@ def _mail_worker(message_id, path, render, network):
                 v.html_text(source).split()) / 2 else v.html_text(source))
             # cleaned: mail text must not reach the terminal with escape sequences
             raw_head = re.split(rb"\r?\n\r?\n", r.stdout, maxsplit=1)[0]
-            info = {"text": cfg.clean(plain) or "(no text)", "has_html": bool(source),
+            try:
+                links = v.mail_links(msg, cfg.get("mail", "link_sites"), cfg.get("mail", "auth_server"))
+            except Exception:  # noqa: BLE001 - odd HTML or headers mustn't stop the mail from showing
+                cfg.log_error("mail links")
+                links = {"links": [], "others": [], "sender": ""}
+            info = {"text": cfg.clean(plain) or "(no text)", "has_html": bool(source), "links": links,
                     "headers": mail_headers(msg), "raw_headers": cfg.clean(raw_head.decode("utf-8", "replace")),
                     "designed": bool(source) and good is None,
                     "source": source or f"<pre>{_html.escape(text or '')}</pre>", "cids": cids}
@@ -3967,22 +4022,84 @@ def _mail_worker(message_id, path, render, network):
         _preview["busy"] = None
 
 
-def save_mail(mb, kind, what):
-    """Save the open mail to SAVE_DIR as shown (the rendering as PNG, a text-only
-    mail as .txt), named "YYYY-MM-DD From - Subject"."""
-    if kind == "failed":
-        return "couldn't render it, so nothing saved"
+def save_name(mb):
+    """"YYYY-MM-DD From - Subject", as a file name."""
     when = re.search(r"\d{4}-\d\d-\d\d", mb["from"])
     sender = re.sub(r"\s*<[^>]*>|\s*·.*", "", mb["from"]).strip(' "')
     name = f"{when.group(0) if when else time.strftime('%Y-%m-%d')} {sender[:40]} - {mb['subject'][:80]}"
     name = re.sub(r"[/\\\x00-\x1f\x7f]+", "-", name.replace(":", "")).strip(" .-") or "mail"
-    ext = ".png" if kind == "png" else ".txt"
+    while len(name.encode()) > 150:  # file names end at 255 bytes; an attachment's name comes after it
+        name = name[:-1]
+    return name.strip(" .-")
+
+
+def free_path(name, ext):
+    """SAVE_DIR/name+ext, numbered if it's taken: never overwrite."""
     os.makedirs(SAVE_DIR, exist_ok=True)
     path, n = os.path.join(SAVE_DIR, name + ext), 1
-    while os.path.exists(path):  # never overwrite
+    while os.path.exists(path):
         n += 1
         path = os.path.join(SAVE_DIR, f"{name} {n}{ext}")
+    return path
+
+
+def save_pdf_in_background(ui, wakes, mb):
+    """s: the mail as a PDF (with its remote images if they're shown), its
+    attachments next to it. A renderer that prints no PDFs: save_mail."""
+    info, name = _mail_info[mb["id"]], save_name(mb)
+
+    def run():
+        import email
+        import email.policy
+        import tempfile
+        try:
+            v = viewer_module()
+            headers = [("Subject", mb["subject"])] + (info.get("headers") or [("From", mb["from"])])
+            with tempfile.TemporaryDirectory(prefix="mausi-save-") as work:
+                pdf = v.render_pdf(RENDER_CMD, v.print_html(info["source"], info["cids"], headers, mb["net"]), work, mb["net"])
+                if not pdf:
+                    if info["has_html"] and not (mail_html(mb["id"], mb["html"]) or mb["net"]):
+                        mb["html"], mb["scroll"] = True, 0
+                    mb["save"] = True
+                    ui.say("no PDF from the renderer: saving it as shown…", 3)
+                    return
+                path = free_path(name, ".pdf")
+                shutil.copyfile(pdf, path)
+            said = f"saved: {path.replace(os.path.expanduser('~'), '~', 1)}"
+            try:
+                r = subprocess.run(MAIL_CMD + [f"--raw={mb['id']}"] + mail_folder_args(mb["id"]), capture_output=True, timeout=60)
+                if r.returncode != 0 or not r.stdout:
+                    raise OSError("the mail couldn't be fetched")
+                files = v.attachments(email.message_from_bytes(r.stdout, policy=email.policy.default))
+                for filename, data in files:
+                    stem, ext = os.path.splitext(filename)
+                    target = free_path(f"{name} - {stem}", ext)
+                    with open(target, "xb") as f:
+                        f.write(data)
+                    if sys.platform == "darwin":  # as a browser's download: macOS checks it before it opens
+                        subprocess.run(["xattr", "-w", "com.apple.quarantine", f"0081;{int(time.time()):x};mausi;", target],
+                                       capture_output=True)
+                if files:
+                    said += f" + {len(files)} attachment{'s' if len(files) > 1 else ''}"
+            except Exception as e:  # noqa: BLE001 - the PDF is there; say what isn't
+                cfg.log_error("mail attachments")
+                said += f" · NOT all attachments: {str(e)[:60]}"
+            ui.say(said, 6)
+        except Exception as e:  # noqa: BLE001 - say it rather than lose it with the thread
+            cfg.log_error("mail pdf")
+            ui.say(f"couldn't save it: {type(e).__name__}: {str(e)[:60]}", 5)
+        finally:
+            wakes[1].set()
+    threading.Thread(target=run, daemon=True).start()
+
+
+def save_mail(mb, kind, what):
+    """Save the open mail to SAVE_DIR as shown: the rendering as PNG, a
+    text-only mail as .txt."""
+    if kind == "failed":
+        return "couldn't render it, so nothing saved"
     try:
+        path = free_path(save_name(mb), ".png" if kind == "png" else ".txt")
         if kind == "png":
             shutil.copyfile(what[0], path)
         else:
@@ -4114,7 +4231,28 @@ def unsubscribe_in_background(ui, wakes, offer):
     return f"unsubscribing from {offer['site']} …"
 
 
-_deleting = {}  # message id -> subject, while its delete runs
+_deleting = {}  # message id -> subject, while its delete (or archiving) runs
+
+
+def archive_mail_in_background(ui, wakes, message_id, subject):
+    """A: to the archive folder, in a thread like a delete. Nothing is asked:
+    it's a move, and search still finds the mail."""
+    if message_id in _deleting:
+        return "already moving it"
+    _deleting[message_id] = subject
+
+    def run():
+        try:
+            said = delete_mail(message_id, subject, "archive")
+        except Exception as e:  # noqa: BLE001 - say it rather than lose it with the thread
+            said = f"couldn't archive it: {type(e).__name__}: {str(e)[:60]}"
+        finally:
+            _deleting.pop(message_id, None)
+        ui.say(said, 4)
+        wakes[1].set()
+    threading.Thread(target=run, daemon=True).start()
+    wakes[1].set()
+    return None
 
 
 def delete_mail_in_background(ui, wakes, message_id, subject):
@@ -4148,14 +4286,15 @@ def delete_mail_in_background(ui, wakes, message_id, subject):
     return None
 
 
-def delete_mail(message_id, subject):
+def delete_mail(message_id, subject, verb="delete"):
+    """Move the mail to the trash (verb "archive": to the archive folder)."""
     try:
-        r = subprocess.run(MAIL_CMD + [f"--delete={message_id}"] + mail_folder_args(message_id),
+        r = subprocess.run(MAIL_CMD + [f"--{verb}={message_id}"] + mail_folder_args(message_id),
                            capture_output=True, text=True, timeout=30)
     except subprocess.TimeoutExpired:
-        return "no answer from the mail server in 30 s: it may or may not be deleted"
+        return f"no answer from the mail server in 30 s: it may or may not be {verb}d"
     if r.returncode != 0:
-        return f"couldn't delete it: {(r.stderr or r.stdout).strip()[:80]}"
+        return f"couldn't {verb} it: {(r.stderr or r.stdout).strip()[:80]}"
     if mail_search:
         mail_search["messages"] = [m for m in mail_search["messages"] if m.get("message_id") != message_id]
     with lock:
@@ -4166,7 +4305,7 @@ def delete_mail(message_id, subject):
     refresh_mail()
     if ctx:
         ctx.refresh("mail_sync")  # the local copy follows (if there is one)
-    return f"deleted: {subject[:60]}"
+    return f"{verb}d: {subject[:60]}"
 
 
 def perform(action, verb="open"):
@@ -4254,7 +4393,7 @@ KEYS = {"\033[A": "up", "\033OA": "up", "\033[B": "down", "\033OB": "down",
         "\033[Z": "backtab", "\033[5~": "pgup", "\033[6~": "pgdn"}
 
 
-HELP = """Keys work with or without Shift, except D and L.
+HELP = """Keys work with or without Shift, except D, L and (on a mail) A.
 
 Moving around
   ↑↓ / j k        move (mouse wheel too) · PgUp/PgDn ten rows
@@ -4266,7 +4405,8 @@ Moving around
   ?               this list · r refresh everything · q quit
 
 On the selected row
-  Enter           open it (link, tab, mail in Gmail…) or copy it
+  Enter           open it (link, tab, mail in Gmail…) or copy it; on a meeting
+                  with attendees: show them (Enter again joins)
   Space           details (j/k scroll, Enter opens, c copies — a task's whole
                   TASK.md, a task file's contents, else the text shown —
                   Esc/Space closes); on a task's file it shows the file
@@ -4274,12 +4414,17 @@ On the selected row
   w               worktree for its ticket (created if needed)
   s               shell: in the task's folder, or in the container / pod
   e               edit: the task's TASK.md, a snippet or a quick note
+  A               on a mail: archive it (the mail server's Archive folder)
+  s               in an open mail: save it as a PDF, with its attachments
+  l               in an open mail: its trusted links (verified sender, own
+                  site, [mail] link_sites); a number opens one
   o               on a mail: open it (commands.mail_open) · elsewhere: the web board
   R               new reminder: title [@list] [due today|tomorrow|YYYY-MM-DD]
   d               done: a task or reminder (asks first; on a done task: reopen
                   it) · dismiss a notification (also closes it on the desktop) ·
                   delete a snippet or quick note (asks first) ·
-                  on a Needs-you item: done (the next triage leaves it out; u undoes)
+                  on a Needs-you item: done (the next triage leaves it out; u undoes) ·
+                  on a link in Links: done (u undoes)
   D               dismiss all notifications (asks first)
 
 Tasks
@@ -4315,7 +4460,7 @@ Stages: PLAN ▸ DEV ▸ REVIEW ▸ FWD (forwarded to the final reviewer) ▸ VE
 # Keys work with or without Shift (a missed Shift never does something else),
 # except these: D (dismiss all) is the bigger version of d, and l already moves
 # right, so L (log energy) needs the Shift.
-CASED_KEYS = ("D", "L", "R")
+CASED_KEYS = ("A", "D", "L", "R")
 KEY_RE = re.compile(r"\033\[<[0-9;]*[mM]|\033\[[0-9;]*[~A-Za-z]|\033O[A-Z]|\033|.", re.S)
 # An escape sequence that hasn't ended yet, at the end of what was read.
 PARTIAL_RE = re.compile(rb"\033(?:\[<?[0-9;]*|O)?$")
@@ -4664,9 +4809,24 @@ def _process_key(ui, key, wakes):
             mb["net"], mb["scroll"] = True, 0
         elif key == "H":
             mb["raw"], mb["scroll"] = not mb.get("raw"), 0
+            mb["links"] = False
+        elif key == "l":
+            mb["links"], mb["raw"], mb["scroll"] = not mb.get("links"), False, 0
+        elif mb.get("links") and len(key) == 1 and key in "123456789":
+            links = ((_mail_info.get(mb["id"]) or {}).get("links") or {}).get("links") or []
+
+            def open_link(text):
+                if not re.fullmatch("[0-9]{1,4}", text) or not 1 <= int(text) <= len(links):
+                    return f"no link {text}"
+                link = links[int(text) - 1]
+                return f"opening {link['host']}" if cfg.open_url(link["url"]) else "couldn't open the browser"
+            if len(links) > 9:  # maybe two digits: Enter opens it
+                ui.prompt = {"label": "Open link", "text": key, "done": open_link}
+            else:
+                ui.say(open_link(key), 3)
         elif key == "h":
             mb["html"], mb["net"], mb["scroll"] = not (mail_html(mb["id"], mb["html"]) or mb["net"]), False, 0
-            mb["raw"] = False
+            mb["raw"] = mb["links"] = False
         elif key == "o":
             info = _mail_info.get(mb["id"]) or {}
             if info.get("source"):
@@ -4675,12 +4835,18 @@ def _process_key(ui, key, wakes):
                 with open(path, "w", encoding="utf-8") as f:
                     f.write(v.page_html(info["source"], info["cids"], network=True))
                 ui.say("opening it in the browser" if cfg.open_url("file://" + path) else "couldn't open the browser", 2)
-        elif key == "s":  # saved as shown; a mail shown as text is rendered first, if it has HTML
-            info = _mail_info.get(mb["id"]) or {}
-            if info.get("has_html") and RENDER_CMD and not (mail_html(mb["id"], mb["html"]) or mb["net"]):
-                mb["html"], mb["scroll"] = True, 0
-            mb["save"] = True
-            ui.say("saving…", 2)
+        elif key == "s":  # a PDF and the attachments; without a renderer the mail's text
+            if RENDER_CMD and mb["id"] not in _mail_info:
+                ui.say("still loading: s again in a moment", 2)
+            else:
+                ui.say("saving…", 20)
+                if RENDER_CMD:
+                    save_pdf_in_background(ui, wakes, mb)
+                else:
+                    mb["save"] = True
+        elif key == "A":
+            ui.mailbox = None
+            ui.say(archive_mail_in_background(ui, wakes, mb["id"], mb["subject"]) or "", 2)
         elif key == "f":
             ui.mailbox = None
             ui.say(perform(mb["action"], "full") or "", 2)
@@ -4714,6 +4880,15 @@ def _process_key(ui, key, wakes):
             ui.popup = None
         return False
     key = key.lower() if key not in CASED_KEYS else key
+    if key == "A":  # on a mail: archive it; elsewhere a missed Shift
+        action = ui.action() or {}
+        if not (action.get("message_id") and MAIL_VIEWER) or ui.pick:
+            key = "a"
+        else:
+            message = archive_mail_in_background(ui, wakes, action["message_id"], action.get("subject", ""))
+            if message:
+                ui.say(message, 2)
+            return False
     if is_mail(ui.zoom) and ui.preview_focus:  # in the preview: scroll it; Enter, d, o… still act on the mail
         page = max(1, ui.preview_rows - 2)
         steps = {"j": 3, "down": 3, "k": -3, "up": -3, " ": page, "pgdn": page, "b": -page, "pgup": -page}
@@ -4851,6 +5026,8 @@ def handle(ui, key, wakes):
         action = ui.action()
         if action and action.get("zoom"):
             ui.toggle_zoom()
+        elif action and action.get("peek"):  # a meeting: who's invited; Enter in the box joins
+            ui.open_popup()
         elif action and action.get("outside"):
             start_move_into_kitty(ui, action, wakes)
         elif action and action.get("edit") and not action.get("open") and not action.get("task"):
@@ -4862,6 +5039,10 @@ def handle(ui, key, wakes):
             message = perform(action)
             if message:
                 ui.say(message, 3)
+    elif key == "u" and _last_done["kind"] == "link":
+        _last_done["kind"] = None
+        context.mark_link_done(_last_done["link"]["id"], done=False)
+        ui.say(f"back in Links: {_last_done['link']['title']}", 3)
     elif key == "u" and _last_done["kind"] == "triage":
         _last_done["kind"] = None
         title = context.unmark_triage_done()
@@ -4945,7 +5126,11 @@ def handle(ui, key, wakes):
         perform(ui.action(), "worktree")
     elif key == "d":
         action = ui.action()
-        if action and action.get("triage_item"):
+        if action and action.get("mail_link"):
+            context.mark_link_done(action["mail_link"]["id"])
+            _last_done.update(kind="link", link=action["mail_link"])
+            ui.say("done (u takes it back)", 2)
+        elif action and action.get("triage_item"):
             context.mark_triage_done(action["triage_item"])
             _last_done["kind"] = "triage"
             ui.say("done — the next triage knows (u takes it back)", 3)

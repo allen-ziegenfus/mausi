@@ -166,7 +166,8 @@ def fetch_reminders(hard=False):
 def section_fetch(key, conf):
     """The fetch for a [sections.<key>] section. triage = true: its items go
     to triage too, unless the command hands over its own digest. One with a
-    mail folder gets that folder's mail, as fetch_mail's (never to triage)."""
+    mail folder gets that folder's mail, as fetch_mail's (to triage only with
+    links = true, and then only for its Links)."""
     if conf["folder"]:
         return lambda hard=False: fetch_mail(hard, conf["command"])
 
@@ -484,9 +485,41 @@ def unmark_triage_done():
     return last["title"]
 
 
+LINKS_DONE = os.path.join(cfg.CACHE_DIR, "links-done.json")
+LINKS_KEEP = 14 * 86400  # a link nobody marked done goes after this long
+
+
+def links_done():
+    """{message id: when} of the Links entries marked done (d)."""
+    try:
+        with open(LINKS_DONE) as f:
+            done = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    return {k: at for k, at in done.items() if time.time() - at < 2 * LINKS_KEEP}
+
+
+def mark_link_done(message_id, done=True):
+    marks = links_done()
+    marks.pop(message_id, None)
+    if done:
+        marks[message_id] = time.time()
+    if not os.path.exists(LINKS_DONE):
+        os.close(os.open(LINKS_DONE, os.O_WRONLY | os.O_CREAT, 0o600))
+    cfg.write_atomic(LINKS_DONE, json.dumps(marks))
+
+
+def open_links(triage):
+    """Triage's links still to show: not marked done, not too old."""
+    done = links_done()
+    return [l for l in (triage or {}).get("links") or []
+            if l["id"] not in done and time.time() - l.get("first", 0) < LINKS_KEEP]
+
+
 def fetch_triage(hard=False):
     """What mausi-triage (Claude over this context) last said needs me:
-    {at, summary, items: [{title, why, urgency, source, ref, url}], error}.
+    {at, summary, items: [{title, why, urgency, source, ref, url}],
+    links: [{id, title, url, host, from, subject, date, first}], error}.
     Runs it when asked (hard) or when its answer is older than TRIAGE_EVERY."""
     try:
         with open(TRIAGE) as f:

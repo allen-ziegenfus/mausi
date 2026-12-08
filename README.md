@@ -174,6 +174,7 @@ Each of these is off until you configure it:
 - **`[commands] calendar`**: a command that prints today's meetings as JSON:
   `{"events": [{"title", "start": "YYYY-MM-DDTHH:MM", "end", "allday", "location", "meet"}], "synced": "…"}`.
   It gets an optional `YYYY-MM-DD` argument for another day. Adds the Today section and meeting reminders.
+  An event can also have `"attendees"`, a list of names: Enter on it then shows them, and Enter again joins.
 - **`[commands] mail`**: a command that prints the Inbox as JSON
   (`{"unread": [...], "messages": [...]}`; see `mail_lines` in `mausi-dash`).
   `mail_open` opens one. `bin/mausi-mail --host imap.example.com --user
@@ -183,13 +184,21 @@ Each of these is off until you configure it:
   `--token-cmd "<command>"` instead: it prints an OAuth2 access token, e.g. one
   from GNOME Online Accounts, and `--user-cmd` can print the user name.
   With `[mail] viewer = true`, Enter on a mail opens it in a box over the
-  dashboard, as text, and d moves it to the trash; the zoomed Mail section
+  dashboard, as text, `d` moves it to the trash and `A` to the
+  server's Archive folder (made if there's none); the zoomed Mail section
   shows the selected mail's text below the list. The mail command must take
-  `--raw ID` and `--delete ID`, as `mausi-mail` does. With `[mail] render`, a
+  `--raw ID`, `--delete ID` and `--archive ID`, as `mausi-mail` does. With `[mail] render`, a
   command that turns an HTML file into a PNG (the contract is in
   `bin/mausi-mail-view`), `h` shows the mail rendered with kitty's graphics,
-  `i` with its remote images, and `f` full screen. `s` saves the mail as shown
-  (rendered as a PNG, else as text) to `[mail] save_dir` (default `~/Downloads`).
+  `i` with its remote images, and `f` full screen. `s` saves the mail as a PDF,
+  with its attachments next to it, to `[mail] save_dir` (default `~/Downloads`);
+  a render command that prints no PDFs gives a PNG, and without one it's the text.
+  `l` lists the mail's trusted links and a number opens one: https links to the
+  sender's own site, in a mail whose sender the mail server verified (DMARC).
+  That needs `[mail] auth_server`, the name your server puts first in a mail's
+  top `Authentication-Results` header (`H` shows it), such as `mx.example.com`.
+  `[mail] link_sites = ["example.com"]` trusts more sites, such as a company's
+  second domain.
   In the zoomed Mail section, Enter after `/` searches every folder on the
   server (the mail command's `--search WORDS`).
 - **`[mail] sync`**: a command the collector runs every 5 minutes (and after
@@ -228,7 +237,10 @@ Each of these is off until you configure it:
   With `folder` in place of `command`, it's a second Mail section for that mail
   folder, with the same keys, preview and mail box. It runs `[commands] mail`
   with `--folder` and `--days`, as `mausi-mail` takes them. Its mails don't go
-  to triage.
+  to triage, unless `links = true`: then triage looks through them (sender,
+  subject, the links' text and site) for the Links section. Links shows what is
+  worth opening in new mail (a statement, a bill, a document to sign), from the
+  unread Inbox and these folders, trusted links only: Enter opens, `d` is done.
 
   ```toml
   [sections.orders]

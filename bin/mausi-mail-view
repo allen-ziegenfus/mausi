@@ -9,7 +9,8 @@ Python 3.9+, standard library only.
 The render command is run as `COMMAND IN.html OUT.png --width CSS_PX
 --max-pixels N [--network]`: lay the page out that wide and shoot it whole as
 a PNG no taller (or wider) than N pixels; without --network nothing outside
-may load. The page it gets is already made safe here (scripts and redirects
+may load. With OUT.pdf it prints the page to a PDF instead (a renderer that
+can't: no file, and mausi saves the PNG). The page it gets is already made safe here (scripts and redirects
 out, a Content-Security-Policy that blocks remote content, frames and local
 files; cid: images inlined), and sets document.title to "H:<height>" once
 loaded, for renderers that need the height. Without --network the renderer
@@ -93,7 +94,8 @@ def mail_site(host):
     """example.com for news.e.example.com (example.co.uk for a.example.co.uk):
     close enough to tell a sender's own links from another company's."""
     labels = host.lower().rstrip(".").split(".")
-    two_part = len(labels) >= 3 and len(labels[-1]) == 2 and labels[-2] in ("co", "com", "org", "net", "ac", "gov", "edu")
+    two_part = len(labels) >= 3 and len(labels[-1]) == 2 and labels[-2] in (
+        "co", "com", "org", "net", "ac", "gov", "edu", "or", "ne", "go", "gv", "gob", "gouv", "ltd", "plc", "nhs", "sch")
     return ".".join(labels[-3:] if two_part else labels[-2:])
 
 
@@ -143,6 +145,109 @@ def unsubscribe(offer, open_url):
             pass  # its page, then
     return (f"opening {offer['host']}'s unsubscribe page …" if open_url(offer["url"])
             else f"couldn't open {offer['host']}'s unsubscribe page")
+
+
+def verified_sender(msg, server):
+    """The From domain, if the receiving mail server checked it (dmarc=pass in
+    the topmost Authentication-Results, which must name server, [mail]
+    auth_server: a sender can put in one of their own), else ""."""
+    import email.utils
+    senders = msg.get_all("From") or []
+    results = msg.get_all("Authentication-Results") or []
+    if len(senders) != 1 or not results:
+        return ""
+    addresses = email.utils.getaddresses([str(senders[0])])
+    domain = addresses[0][1].rpartition("@")[2].lower() if len(addresses) == 1 else ""
+    # The sender picks parts of this header (smtp.mailfrom): quoted text goes
+    # first, so it can't pass for a result of its own.
+    found = re.sub(r'"(?:\\.|[^"\\])*"', "", re.sub(r"\s+", " ", str(results[0])))
+    if not server or found.split(";")[0].strip().lower() != server.strip().lower():
+        return ""
+    dmarc = [p.strip().lower() for p in found.split(";") if p.strip().lower().startswith("dmarc=")]
+    if '"' in found or len(dmarc) != 1 or not re.match(r"dmarc=pass\b", dmarc[0]):
+        return ""
+    checked = re.search(r"\bheader\.from=([a-z0-9.-]+)(?:\s|$)", dmarc[0])
+    return domain if checked and domain and checked.group(1) == domain else ""
+
+
+def link_host(url):
+    """The host of a plain https link, else "". Strict, as browsers and urlsplit
+    read odd URLs (backslashes, user@host) differently."""
+    m = re.fullmatch(r"https://([a-z0-9-]+(?:\.[a-z0-9-]+)+)(?::443)?(?:[/?#][^\s\\\x00-\x20\x7f-\x9f]*)?", url, re.I)
+    return m.group(1).lower() if m else ""
+
+
+def mail_links(msg, sites=(), server=""):
+    """The mail's links worth trusting: {"links": [{"label", "url", "host"}],
+    "others": [hosts left out], "sender": the checked From domain or ""}.
+    Trusted: plain https, in a mail whose sender is verified, to the sender's
+    own site or one of sites ([mail] link_sites)."""
+    from html.parser import HTMLParser
+
+    class Anchors(HTMLParser):
+        def __init__(self):
+            super().__init__()
+            self.found, self.open = [], False
+
+        def handle_starttag(self, tag, attrs):
+            attrs = dict(attrs)
+            if tag == "a":
+                self.open = bool(attrs.get("href"))
+                if self.open:
+                    self.found.append([attrs["href"].strip(), "", attrs.get("title") or ""])
+            elif tag == "img" and self.open and attrs.get("alt"):
+                self.found[-1][2] = self.found[-1][2] or attrs["alt"]
+
+        def handle_endtag(self, tag):
+            if tag == "a":
+                self.open = False
+
+        def handle_data(self, data):
+            if self.open:
+                self.found[-1][1] += data
+
+    source, text, _ = body_parts(msg)
+    if source:
+        parser = Anchors()
+        parser.feed(source)
+        parser.close()
+        found = [(url, label.strip() or alt) for url, label, alt in parser.found]
+    else:
+        found = [(u.rstrip(".,;:!?)]'*"), "") for u in re.findall(r"https?://[^\s<>\"]+", text or "", re.I)]
+    sender = verified_sender(msg, server)
+    trusted = [s.lower().strip(".") for s in sites] + [mail_site(sender)] if sender else []
+    links, others, seen = [], [], set()
+    for url, label in found:
+        if not re.match(r"https?:", url, re.I) or url in seen:
+            continue
+        seen.add(url)
+        host = link_host(url)
+        if host and any(host == s or host.endswith("." + s) for s in trusted):
+            label = clean(re.sub(r"[\s​-‏‪-‮⁠-⁩﻿͏\xad]+", " ", label)).strip()
+            links.append({"label": label[:100] or "(no text)", "url": url, "host": host})
+        else:
+            m = re.match(r"https?://([a-z0-9.-]+)(?=[:/?#]|$)", url, re.I)
+            other = m.group(1).lower() if m else "(odd address)"
+            if other not in others:
+                others.append(other)
+    return {"links": links, "others": others, "sender": sender}
+
+
+def links_text(found, urls=False):
+    """mail_links' result as a numbered list."""
+    out = []
+    for n, link in enumerate(found["links"], 1):
+        out.append(f"{n:>3}  {link['label']}  ({link['host']})")
+        if urls:
+            out.append(f"     {link['url']}")
+    if not out:
+        out.append("No trusted links in this mail.")
+    if not found["sender"]:
+        out += ["", "The mail server ([mail] auth_server) didn't verify the sender, so no link is trusted."]
+    elif found["others"]:
+        out += ["", "Left out, not the sender's own site over https: " + ", ".join(found["others"][:12])
+                + (" …" if len(found["others"]) > 12 else "")]
+    return "\n".join(out)
 
 
 MARKUP_RE = re.compile(r"(?i)<(?:/?(?:html|div|p|span|strong|em|code|pre|h[1-6]|ul|ol|li|table|tr|td|details|summary)|br\s*/?|a\s+href=)[\s>/=]")
@@ -234,6 +339,47 @@ def page_html(source, cids, network=False):
     probe = (f"<script nonce='{nonce}'>addEventListener('load',()=>{{document.title='H:'+Math.ceil("
              "Math.max(document.documentElement.scrollHeight,document.body?document.body.scrollHeight:0))})</script>")
     return f"<!doctype html><html><head>{head}</head><body>{source}{probe}</body></html>"
+
+
+def print_html(source, cids, headers, network=False):
+    """page_html for a PDF: the mail under its headers [(name, value)]."""
+    rows = "".join(f"<div><b>{html.escape(n)}:</b> {html.escape(v)}</div>" for n, v in headers)
+    top = ("<style>@page{margin:12mm}*{-webkit-print-color-adjust:exact;print-color-adjust:exact}"
+           "pre{white-space:pre-wrap}</style>"
+           "<div style='font:13px/1.5 sans-serif;color:#000;text-align:left;border-bottom:1px solid #999;"
+           f"padding-bottom:8px;margin-bottom:12px'>{rows}</div>")
+    return page_html(top + source, cids, network)
+
+
+def render_pdf(command, page, workdir, network=False):
+    """Path of the page as a PDF from the render command, or None."""
+    path, pdf = os.path.join(workdir, "print.html"), os.path.join(workdir, "mail.pdf")
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(page)
+    try:
+        subprocess.run(command + [path, pdf, "--width", str(WIDTH), "--max-pixels", str(KITTY_MAX)]
+                       + (["--network"] if network else []), capture_output=True, timeout=90)
+        with open(pdf, "rb") as f:
+            return pdf if f.read(5) == b"%PDF-" else None
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+
+
+def attachments(msg):
+    """[(file name, bytes)] of the mail's attachments (a forwarded mail as
+    .eml); pictures shown inside the mail aren't."""
+    if msg.is_multipart() and msg.get_content_type() != "message/rfc822":
+        return [a for part in msg.iter_parts() for a in attachments(part)]
+    name, attached = msg.get_filename(), msg.get_content_disposition() == "attachment"
+    if not (name or attached) or (msg.get("Content-ID") and not attached and msg.get_content_maintype() == "image"):
+        return []
+    if msg.get_content_type() == "message/rfc822":
+        data, name = msg.get_payload(0).as_bytes(), re.sub(r"(?i)(\.eml)?$", ".eml", name or "mail", count=1)
+    else:
+        data = msg.get_payload(decode=True) or b""
+    name = re.sub(r"[/\\:\x00-\x1f\x7f-\x9f\u200b-\u200f\u202a-\u202e\u2060-\u2069]+", "-", str(name or "attachment"))
+    stem, ext = os.path.splitext(name.strip(" .-") or "attachment")
+    return [(stem.encode("utf-8", "replace")[:70].decode("utf-8", "ignore") + ext[:12], data)]
 
 
 def render(command, page, workdir, network=False):

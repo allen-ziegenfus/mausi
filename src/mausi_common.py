@@ -102,7 +102,8 @@ DEFAULTS = {
     },
     "triage": {
         "enabled": False,                   # every 30 min (when something new came in) and on i: Claude reads
-                                            # the context and lists what needs you; sends mail and Slack to Claude
+                                            # the context and lists what needs you, and links worth opening
+                                            # in new mail; sends mail and Slack to Claude
         "model": "sonnet",                  # the claude -p model for it
     },
     "review": {
@@ -115,10 +116,13 @@ DEFAULTS = {
         "sync": "",                         # run every 5 min by the collector (and after a delete): keeps
                                             # the local copy of the mail mausi-mail --local reads
         "viewer": False,                    # Enter on a mail: a box over the dashboard; d deletes (the mail
-                                            # command must take --raw ID and --delete ID, as mausi-mail does)
+                                            # command must take --raw, --delete and --archive ID, as mausi-mail does)
         "render": "",                       # HTML to PNG, for the rendered view (h): <cmd> IN.html OUT.png
                                             # --width CSS_PX --max-pixels N [--network]; "" = text only
-        "save_dir": "~/Downloads",          # s in the mail box saves the mail here (rendered: PNG)
+        "auth_server": "",                  # the name your mail server puts first in Authentication-Results;
+                                            # "" = no sender counts as verified, so no link is trusted
+        "link_sites": [],                   # l in the mail box: sites trusted besides the sender's own
+        "save_dir": "~/Downloads",          # s in the mail box saves the mail here (PDF, attachments)
     },
     "commands": {
         "calendar": "",                     # prints today's meetings as JSON (optional arg: YYYY-MM-DD)
@@ -379,7 +383,7 @@ def reminders_commands():
 
 
 # The dashboard's own sections; a [sections.<key>] with one of these names is ignored.
-BUILTIN_SECTIONS = frozenset({"you", "today", "standup", "needs", "reminders", "sessions", "projects", "pinned", "tasks",
+BUILTIN_SECTIONS = frozenset({"you", "today", "standup", "needs", "links", "reminders", "sessions", "projects", "pinned", "tasks",
                               "docker", "kube", "slack", "notifications", "mail", "notes", "prs", "boards", "jira",
                               "jira_created", "recent"})
 
@@ -390,7 +394,8 @@ SECTION_PROBLEMS = []  # [sections] entries custom_sections() had to leave out
 def custom_sections(clashes=False):
     """[sections.<key>]: sections from any command that prints items (see
     README, "Your own sections"). {key: {"title", "command": argv, "every":
-    seconds, "done": argv template or [], "triage": bool, "folder", "days"}};
+    seconds, "done": argv template or [], "triage": bool, "folder", "days",
+    "links": bool (a mail folder whose links triage looks through)}};
     one without a command, or (unless clashes) named like a built-in section,
     is left out. With folder (a mail folder) it's a Mail section of that
     folder: the command is [commands] mail with --folder and --days."""
@@ -427,6 +432,7 @@ def custom_sections(clashes=False):
                     "done": done,
                     "triage": bool(conf.get("triage")),
                     "folder": folder,
+                    "links": bool(folder and conf.get("links")),
                     "days": days}
     return out
 
