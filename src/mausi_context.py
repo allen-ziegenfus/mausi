@@ -275,19 +275,30 @@ def fetch_projects(hard=False):
     return {"groups": groups}, None
 
 
+def calendar_days(start, stop):
+    """{date: <calendar command output>} for the days start..stop-1 from today."""
+    first = datetime.date.today()  # calendar days, so a DST change can't skip or repeat one
+    out = {}
+    for n in range(start, stop):
+        date = (first + datetime.timedelta(days=n)).isoformat()
+        try:
+            out[date] = cfg.clean(json.loads(run(CALENDAR_CMD + [date], 60) or ""))
+        except (TypeError, json.JSONDecodeError):  # shown as unknown, not as a free day
+            out[date] = {"events": [], "error": f"{os.path.basename(CALENDAR_CMD[0])} failed"}
+    return out
+
+
+def fetch_calendar_later(hard=False):
+    """{date: <calendar command output>} for the two weeks after fetch_calendar's
+    days: the zoomed Today fills a tall window with them."""
+    return calendar_days(7, 21), None
+
+
 def fetch_calendar(hard=False):
     """{"today": <calendar command output>, "tomorrow": {...}, "week": {date: {...}}}:
     week is the 5 days after tomorrow, for the zoomed Today."""
-    first = datetime.date.today()  # calendar days, so a DST change can't skip or repeat one
-
-    def day(n):
-        date = (first + datetime.timedelta(days=n)).isoformat()
-        try:
-            return date, cfg.clean(json.loads(run(CALENDAR_CMD + [date], 60) or ""))
-        except (TypeError, json.JSONDecodeError):  # shown as unknown, not as a free day
-            return date, {"events": [], "error": f"{CALENDAR_CMD[0]} failed"}
-    later = day(1)[1]
-    week = dict(day(n) for n in range(2, 7))
+    later = next(iter(calendar_days(1, 2).values()))
+    week = calendar_days(2, 7)
     try:
         today = cfg.clean(json.loads(run(CALENDAR_CMD, 60) or ""))
         today.setdefault("running", True)  # the command can say its source isn't running
@@ -573,6 +584,7 @@ SOURCES = {
     "board": (fetch_board, 60 if BOARD_URL else 180, cfg.BOARD),  # a command (e.g. gh) is slower: every 3 min
     "mail": (fetch_mail, 120, bool(MAIL_CMD)),
     "calendar": (fetch_calendar, 120, bool(CALENDAR_CMD)),
+    "calendar_later": (fetch_calendar_later, 1800, bool(CALENDAR_CMD)),  # a command a day: seldom
     "weather": (fetch_weather, 1800, bool(WEATHER_CMD)),  # forecasts change slowly
     "reminders": (fetch_reminders, 120, bool(REMINDERS_CMDS)),
     "mail_sync": (fetch_mail_sync, 300, bool(MAIL_SYNC_CMD)),

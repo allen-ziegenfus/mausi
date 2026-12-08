@@ -14,7 +14,7 @@ Prints {"alerts": [{"day", "kind", "text"}], "days": [{"date", "high", "low",
 "feels_high", "rain", "snow", "pop", "wind", "code", "sky"}], "hours": [{"time",
 "temp", "feels", "pop", "code", "sky"}], "units"}: alerts for today and
 tomorrow, nothing when the weather stays about the same; days from yesterday
-to six days ahead, hours for the next 24; "sky" is the weather code in a few
+to 15 days ahead, hours for the next 24; "sky" is the weather code in a few
 words ("partly cloudy", "light rain"), "pop" the chance of rain or snow in %,
 "wind" the strongest wind (mph or km/h).
 """
@@ -38,7 +38,7 @@ SKY = {0: "clear", 1: "mostly clear", 2: "partly cloudy", 3: "overcast", 45: "fo
 
 
 def fetch(lat, lon, us):
-    q = {"latitude": lat, "longitude": lon, "timezone": "auto", "past_days": 1, "forecast_days": 7,
+    q = {"latitude": lat, "longitude": lon, "timezone": "auto", "past_days": 1, "forecast_days": 16,
          "daily": "temperature_2m_max,temperature_2m_min,apparent_temperature_max,"
                   "rain_sum,showers_sum,snowfall_sum,weather_code,"
                   "precipitation_probability_max,wind_speed_10m_max",
