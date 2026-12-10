@@ -251,6 +251,70 @@ def digest(doc, board, start, since=None, extra=()):
     return "\n".join(out)
 
 
+def walks(board):
+    """Whether this board's standup goes through it ticket by ticket ([standup] walk)."""
+    name = (board.get("standup") or "").lower()
+    return any(w and w.lower() in name for w in cfg.get("standup", "walk") or [])
+
+
+def short_pr(ref):
+    """liferay-appsec/liferay-portal#3664 -> appsec#3664."""
+    owner, _, num = str(ref or "").partition("#")
+    return f"{owner.split('/')[0].removeprefix('liferay-')}#{num}" if num else str(ref or "")
+
+
+def not_forwarded(p):
+    """The checks the CI bot names when it won't forward a PR, or ''."""
+    text = p.get("last_comment_text") or ""
+    if "not be forwarded" not in text:
+        return ""
+    return ", ".join(re.findall(r"❌\s*(\S[^❌✅]*?)\s+-\s", text)) or "checks"
+
+
+def last_note(t):
+    """A task's newest dated note, without its date."""
+    for n in reversed(t.get("notes") or []):
+        n = n[2:] if n.startswith("- ") else n
+        m = re.match(r"(\d{4}-\d{2}-\d{2})\b[^:]*:?\s*", n)
+        if m:
+            return n[m.end():]
+    return ""
+
+
+def ticket_lines(doc, board):
+    """One line per ticket of mine on the board: status, my PRs for it (review,
+    CI, why the bot won't forward) and the newest note of its task. No Claude:
+    it's what the standup asks about when it goes through the board."""
+    data = (doc.get("sources", {}).get("board") or {}).get("data") or {}
+    prs = {}
+    for p in data.get("mine") or []:
+        for k in set(tasks.KEY_RE.findall(p.get("title") or "")):
+            prs.setdefault(k, []).append(p)
+    owner = {}
+    for t in tasks.load_all():
+        if not t.get("done"):
+            for k in tasks.task_tickets(t):
+                owner.setdefault(k, t)
+    for t in tasks.load_all():  # then the tickets a task watches (one task can wait on several)
+        if not t.get("done"):
+            for k in t.get("watch") or []:
+                owner.setdefault(k, t)
+    out = []
+    for i in board.get("items") or []:
+        ref = i.get("ref")
+        parts = [f"{ref} {clip(i.get('title'), 60)} · {i.get('status')}"]
+        for p in prs.get(ref, []):
+            s = f"{short_pr(p.get('ref'))} {(p.get('review') or 'no review').lower().replace('_', ' ')}, CI {(p.get('ci') or '?').lower()}"
+            blocked = not_forwarded(p)
+            parts.append(s + (f", not forwarded: {blocked}" if blocked else ""))
+        t = owner.get(ref)
+        note = last_note(t) if t else ""
+        if note:
+            parts.append(f"{t['id']}: {clip(note, 110)}")
+        out.append(" · ".join(parts))
+    return out
+
+
 def ask(text):
     """(answer dict, cost in USD, error)."""
     os.makedirs(WORKDIR, exist_ok=True)
@@ -288,6 +352,9 @@ def as_text(d):
         if d.get(key):
             lines.append(f"{title}:")
             lines += [f"• {x}" for x in d[key]]
+    if d.get("tickets"):
+        lines.append("Tickets:")
+        lines += [f"• {x}" for x in d["tickets"]]
     return "\n".join(lines) or "(empty)"
 
 
@@ -314,6 +381,8 @@ def draft(doc, board, ev, since=None, extra=()):
          "meeting": ev.get("title") if ev else None, "start": ev.get("start") if ev else None,
          "day": time.strftime("%Y-%m-%d"), "at": time.time(), "cost": cost, "error": error,
          "since": time.strftime("%a %b %d", time.localtime(since)) if since else None}
+    if walks(board):
+        d["tickets"] = ticket_lines(doc, board)
     d["text"] = as_text(d)
     return d
 

@@ -99,6 +99,8 @@ DEFAULTS = {
                                             # board's digest, task notes and PRs
         "lead_minutes": 30,                 # how long before the meeting
         "model": "sonnet",
+        "walk": [],                         # standups (part of the meeting name) that go through the board ticket
+                                            # by ticket: their draft also lists each of my tickets on one line
     },
     "triage": {
         "enabled": False,                   # every 30 min (when something new came in) and on i: Claude reads

@@ -62,6 +62,8 @@ enabled = false                  # before each standup a board names ("standup" 
                                  # drafts what to say from the board, task notes and PRs, or tells you there's no update
 lead_minutes = 30
 model = "sonnet"
+walk = []                        # standups that go through the board ticket by ticket (e.g. ["DT- Daily"]): their
+                                 # draft also lists each of my tickets with its status, PRs and latest task note
 
 [review]
 forward_owner = ""               # GitHub owner of the repo PRs get forwarded to for a final review
