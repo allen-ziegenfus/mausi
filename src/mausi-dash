@@ -73,6 +73,7 @@ import calendar
 import datetime
 import json
 import os
+import random
 import re
 import select
 import shlex
@@ -2532,10 +2533,38 @@ def day_bgs(w, units, rows):
     return out
 
 
-def shade(s, bg, width):
-    """s on bg, filling width cells (bg comes back after every reset in s)."""
+def shade(s, bg, width, speck=None):
+    """s on bg, filling width cells (bg comes back after every reset in s).
+    speck(x) gives the padding's cell at column x (a raindrop, a flake or " ")."""
     s = clip(s, width)
-    return bg + s.replace(RESET, RESET + bg) + " " * max(0, width - visible_len(s)) + RESET
+    used = visible_len(s)
+    pad = "".join((speck or (lambda x: " "))(x) for x in range(used, width))
+    return bg + (s + pad).replace(RESET, RESET + bg) + RESET
+
+
+RAIN_SPECK, SNOW_SPECK = "\033[38;2;150;190;255m'", "\033[38;2;235;240;255m*"
+SPECK_MAX = 0.12  # the share of a column's empty cells with a drop or flake, at 100% chance
+
+
+def day_specks(w, date, rows):
+    """A day column's rain or snow, row by row: a speck(x) for shade(), or None
+    on a dry day. More specks the likelier it is; the same ones every redraw."""
+    pop = (w.get("pop") or 0) / 100
+    snow, rain = (w.get("snow") or 0) > 0, (w.get("rain") or 0) > 0
+    if pop < 0.2 or not (snow or rain):
+        return [None] * rows
+    out = []
+    for r in range(rows):
+        rng = random.Random(f"{date}/{r}")
+        marks = {}
+        def speck(x, marks=marks, rng=rng):
+            if x not in marks:
+                hit = rng.random() < pop * SPECK_MAX
+                kind = SNOW_SPECK if snow and (not rain or rng.random() < 0.5) else RAIN_SPECK
+                marks[x] = kind + RESET if hit else " "
+            return marks[x]
+        out.append(speck)
+    return out
 
 
 def week_grid(cols, by_date, width, now, room=None, units=None):
@@ -2592,11 +2621,12 @@ def week_grid(cols, by_date, width, now, room=None, units=None):
         grid.append(cell)
     rows = max(len(c) for c in grid)
     bgs = [day_bgs(by_date.get(date) or {}, units, rows) for date, _ in cols]
+    specks = [day_specks(by_date.get(date) or {}, date, rows) for date, _ in cols]
     out = []
     for r in range(rows):
         sep = f"{DIM}─┼─{RESET}" if r == 3 else f" {DIM}│{RESET} "
-        out.append(("  " + sep.join(shade(c[r] if r < len(c) else "", bg[r], colw) if bg[r] else
-                                    fit(c[r] if r < len(c) else "", colw) for c, bg in zip(grid, bgs)), None))
+        out.append(("  " + sep.join(shade(c[r] if r < len(c) else "", bg[r], colw, sp[r]) if bg[r] else
+                                    fit(c[r] if r < len(c) else "", colw) for c, bg, sp in zip(grid, bgs, specks)), None))
     return out
 
 
