@@ -2458,16 +2458,19 @@ def outlook_line(days, units):
     return [(f"  {' · '.join(bits)}  {DIM}│{RESET} {glance}", None)]
 
 
-def hour_strip(hours):
-    """The next 24 hours every 3, four to a line: "06:00 🌧️ 47° 💧89%"."""
+def hour_strip(hours, units=None):
+    """The next 24 hours every 3, four to a line: "06:00 🌧️ 47° 💧89%", each
+    on its temperature's colour."""
     cells_ = []
     for h in [h for h in hours if isinstance(h, dict)][::3][:8]:
         t, pop = h.get("time") or "", h.get("pop") or 0
         hour = int(t[11:13] or 12)
         rain = f"{CYAN}💧{pop:>2}%{RESET}" if pop >= 20 else "     "
-        cells_.append(f"{DIM}{t[11:16]}{RESET} {weather_icon(h.get('code'), hour < 7 or hour >= 18)} "
-                      f"{_num(h.get('temp')):>3}° {rain}")
-    return [("  " + "   ".join(cells_[i:i + 4]), None) for i in range(0, len(cells_), 4)]
+        text = (f" {t[11:16]} {weather_icon(h.get('code'), hour < 7 or hour >= 18)} "
+                f"{_num(h.get('temp')):>3}° {rain} ")
+        temp = h.get("temp")
+        cells_.append(shade(text, bg_code(temp_rgb(temp, units)), 21) if temp is not None else fit(text, 21))
+    return [("  " + " ".join(cells_[i:i + 4]), None) for i in range(0, len(cells_), 4)]
 
 
 def day_event_lines(day):
@@ -2496,12 +2499,45 @@ def days_grid(days, by_date, width, height, now, units=None):
     The first row is always whole; the last is cut to what is left."""
     n = max(WEEK_GRID_DAYS[0], min((width + 1) // (WEEK_GRID_COL + 3), WEEK_GRID_DAYS[1]))
     out = week_grid(days[:n], by_date, width, now, units=units)
+    last, last_room, start = 0, None, 0  # the last row's first day, its room, where its lines start
     for i in range(n, len(days) - n + 1, n):  # whole rows only
         room = height - len(out) - 1
         if room < WEEK_GRID_ROOM:
             break
-        out += [("", None)] + week_grid(days[i:i + n], by_date, width, now, room, units)
+        out += [row_border(days[i - n:i], days[i:i + n], by_date, width, units)]
+        last, last_room, start = i, room, len(out)
+        out += week_grid(days[i:i + n], by_date, width, now, room, units)
+    if len(out) < height:  # the last row runs on to the bottom
+        out = out[:start] + week_grid(days[last:last + n], by_date, width, now, last_room, units,
+                                      fill=height - start)
     return out
+
+
+def row_border(above, below, by_date, width, units):
+    """The line between two rows of days: under each day a heavy rule in a
+    light tint of where the day above ends (its low) and the one below starts
+    (its high), on their blend; blank under a day without a forecast."""
+    n = len(below)
+    colw = (width - 2 - 3 * (n - 1)) // n
+    def mix(j):
+        w1, w2 = by_date.get(above[j][0]) or {}, by_date.get(below[j][0]) or {}
+        if w1.get("high") is None or w2.get("high") is None:
+            return None
+        a = temp_rgb(w1["low"] if w1.get("low") is not None else w1["high"], units)
+        b = temp_rgb(w2["high"], units)
+        return tuple(round((x + y) / 2) for x, y in zip(a, b))
+    def rule(rgb, text):
+        if not rgb:
+            return " " * len(text)
+        tint = tuple(round(c + (255 - c) * 0.45) for c in rgb)
+        return f"{bg_code(rgb)}\033[38;2;{tint[0]};{tint[1]};{tint[2]}m{text}{RESET}"
+    mixes = [mix(j) for j in range(n)]
+    line = rule(mixes[0], "━━") + rule(mixes[0], "━" * colw)
+    for j in range(1, n):
+        left, right = mixes[j - 1], mixes[j]
+        mid = tuple((x + y) // 2 for x, y in zip(left, right)) if left and right else None
+        line += rule(left, "━") + rule(mid, "╋") + rule(right, "━") + rule(right, "━" * colw)
+    return (line + rule(mixes[-1], "━" * max(0, width - 2 - n * colw - 3 * (n - 1))), None)
 
 
 TEMP_BG = ((0, (60, 30, 110)), (20, (35, 55, 140)), (35, (25, 95, 135)), (50, (30, 110, 80)),
@@ -2528,9 +2564,27 @@ def day_bgs(w, units, rows):
     out = []
     for r in range(rows):
         k = r / max(rows - 1, 1)
-        red, green, blue = (round(x + (y - x) * k) for x, y in zip(top, bottom))
-        out.append(f"\033[48;2;{red};{green};{blue}m")
+        out.append(tuple(round(x + (y - x) * k) for x, y in zip(top, bottom)))
     return out
+
+
+def bg_code(rgb):
+    r, g, b = (round(c) for c in rgb)
+    return f"\033[48;2;{r};{g};{b}m"
+
+
+def grid_sep(left, right, line):
+    """The divider between two day columns on one row: each side's space in its
+    day's colour, the line on their blend in a darker tone; plain when a side
+    has no forecast. line: "│", or "┼" on the row under the weather."""
+    if not left or not right:
+        return f"{DIM}─┼─{RESET}" if line == "┼" else f" {DIM}│{RESET} "
+    mid = tuple((a + b) // 2 for a, b in zip(left, right))
+    dark = tuple(c // 2 for c in mid)
+    fg = f"\033[38;2;{dark[0]};{dark[1]};{dark[2]}m"
+    side = "─" if line == "┼" else " "
+    return (f"{bg_code(left)}{side}{bg_code(mid)}{fg}{line}{RESET}"
+            f"{bg_code(right)}{side}{RESET}")
 
 
 def shade(s, bg, width, speck=None):
@@ -2538,7 +2592,7 @@ def shade(s, bg, width, speck=None):
     speck(x) gives the padding's cell at column x (a raindrop, a flake or " ")."""
     s = clip(s, width)
     used = visible_len(s)
-    pad = "".join((speck or (lambda x: " "))(x) for x in range(used, width))
+    pad = "".join(speck(x) if speck and x > used else " " for x in range(used, width))  # a space after the text
     return bg + (s + pad).replace(RESET, RESET + bg) + RESET
 
 
@@ -2567,10 +2621,11 @@ def day_specks(w, date, rows):
     return out
 
 
-def week_grid(cols, by_date, width, now, room=None, units=None):
+def week_grid(cols, by_date, width, now, room=None, units=None, fill=0):
     """One row of the calendar: a column a day (date, weather, events).
     cols: [(date, {"events", "error"})]. room: at most that many lines; a day
-    with more ends in "+N more"."""
+    with more ends in "+N more". fill: at least that many lines, so the
+    colours reach the bottom of the window."""
     n = len(cols)
     colw = (width - 2 - 3 * (n - 1)) // n
     today = time.strftime("%Y-%m-%d")
@@ -2619,15 +2674,65 @@ def week_grid(cols, by_date, width, now, room=None, units=None):
             cut = max(i for i, at in enumerate(starts) if at < room)  # the first event left out
             cell = cell[:starts[cut]] + [f"{DIM}+{len(starts) - cut} more{RESET}"]
         grid.append(cell)
-    rows = max(len(c) for c in grid)
+    rows = max(max(len(c) for c in grid), fill)
     bgs = [day_bgs(by_date.get(date) or {}, units, rows) for date, _ in cols]
     specks = [day_specks(by_date.get(date) or {}, date, rows) for date, _ in cols]
     out = []
     for r in range(rows):
-        sep = f"{DIM}─┼─{RESET}" if r == 3 else f" {DIM}│{RESET} "
-        out.append(("  " + sep.join(shade(c[r] if r < len(c) else "", bg[r], colw, sp[r]) if bg[r] else
-                                    fit(c[r] if r < len(c) else "", colw) for c, bg, sp in zip(grid, bgs, specks)), None))
+        cells_ = [shade(c[r] if r < len(c) else "", bg_code(bg[r]), colw, sp[r]) if bg[r] else
+                  fit(c[r] if r < len(c) else "", colw) for c, bg, sp in zip(grid, bgs, specks)]
+        line = margin(bgs[0][r], 2) + cells_[0]
+        for i in range(1, n):
+            line += grid_sep(bgs[i - 1][r], bgs[i][r], "┼" if r == 3 else "│") + cells_[i]
+        out.append((line + margin(bgs[-1][r], width - 2 - n * colw - 3 * (n - 1)), None))
     return out
+
+
+WINDOW_TINT = 0.3  # the dash window's background: the temperature's colour, this bright
+
+
+def window_tint():
+    """The dash window's background for the temperature now (the hourly
+    forecast, else today's high), as an OSC 11 colour; None without weather."""
+    with lock:
+        hours, days, units = weather.get("hours") or [], weather.get("days") or [], weather.get("units")
+    hour = time.strftime("%Y-%m-%dT%H")
+    temp = next((h.get("temp") for h in hours if isinstance(h, dict) and (h.get("time") or "")[:13] >= hour), None)
+    if temp is None:
+        today = next((d for d in days if isinstance(d, dict) and d.get("date") == hour[:10]), {})
+        temp = today.get("high")
+    if temp is None:
+        return None
+    r, g, b = (round(c * WINDOW_TINT) for c in temp_rgb(temp, units))
+    return f"\033]11;#{r:02x}{g:02x}{b:02x}\007"
+
+
+def today_band(lines, today, units, width):
+    """The zoomed Today's top (header, alerts, hours) on today's high's colour,
+    so the colours run unbroken from the top of the window."""
+    if not width or not today or today.get("high") is None:
+        return lines
+    bg = bg_code(temp_rgb(today["high"], units))
+    return [(shade(text, bg, width), action) for text, action in lines]
+
+
+BG_RE = re.compile(r"\033\[48;2;[0-9;]+m")
+
+
+def edged(text, width):
+    """text in a width-cell view line after the cursor column, as fit(" " +
+    text) does; a line that starts on a colour (the zoomed Today's) carries it
+    into the cursor column and the end."""
+    first = BG_RE.match(text)
+    if not first:
+        return fit(f" {text}", width)
+    body = clip(text, width - 1)
+    return f"{first.group(0)} {RESET}{body}{RESET}{BG_RE.findall(body)[-1]}{' ' * max(0, width - 1 - visible_len(body))}{RESET}"
+
+
+def margin(rgb, k, text=" "):
+    """k cells of text on rgb (the grid's edges take their day's colour)."""
+    return f"{bg_code(rgb)}{text * k}{RESET}" if rgb and k > 0 else " " * max(k, 0)
 
 
 def meeting_lines(detail=False, width=None):
@@ -2648,7 +2753,7 @@ def meeting_lines(detail=False, width=None):
     if not detail:  # the next few days at a glance (zoomed, the agenda shows each)
         weather_lines += outlook_line(days, units)
     if detail and hours:  # zoomed (z): the next 24 hours, then the calendar
-        weather_lines += hour_strip(hours) + [("", None)]
+        weather_lines += hour_strip(hours, units) + [("", None)]
     by_date = {d.get("date"): d for d in days if isinstance(d, dict)}
     tomorrow = (datetime.date.today() + datetime.timedelta(days=1)).isoformat()
     ahead = [(tomorrow, later)] + sorted((week or {}).items())
@@ -2659,7 +2764,7 @@ def meeting_lines(detail=False, width=None):
         while (date := (first + datetime.timedelta(days=len(cols))).isoformat()) in known:
             cols.append((date, known[date]))
         err = f" {RED}{data['error']}{RESET}" if data["error"] else ""
-        lines = [(head + err, None)] + weather_lines
+        lines = today_band([(head + err, None)] + weather_lines, today, units, width)
         # draw() keeps 4 lines for the header and the bottom edge
         return lines + days_grid(cols, by_date, width, shutil.get_terminal_size().lines - 4 - len(lines), now, units)
     if data["error"]:
@@ -2708,14 +2813,29 @@ def meeting_lines(detail=False, width=None):
             action = meeting_action(e, "tomorrow " + span)
             lines.append((f"  {DIM}tomorrow {span}  {e['title']}{RESET}", action))
     if detail and not grid:  # narrow: the week ahead as a list, each day's weather and events
+        if width and today and today.get("high") is not None:  # today's events on today's colours
+            lines[:first] = today_band(lines[:first], today, units, width)
+            block = lines[first:]
+            lines[first:] = [(shade(text, bg_code(bg), width, sp), action) for (text, action), bg, sp in
+                             zip(block, day_bgs(today, units, len(block)), day_specks(today, today["date"], len(block)))]
         for date, day in ahead:
             try:
                 label = time.strftime("%a %-d %b", time.strptime(date, "%Y-%m-%d"))
             except ValueError:
                 continue
             label = f"Tomorrow {DIM}{label}{RESET}" if date == tomorrow else label
-            lines += [("", None), (f"{BOLD}{label}{RESET}" + day_weather(by_date.get(date), units), None)]
-            lines += day_event_lines(day)
+            block = [(f"{BOLD}{label}{RESET}" + day_weather(by_date.get(date), units), None)] + day_event_lines(day)
+            w = by_date.get(date) or {}
+            if not width or w.get("high") is None:
+                lines += [("", None)] + block
+                continue
+            # the day on its colours, as in the calendar, under a rule from the day before
+            before = by_date.get((datetime.date.fromisoformat(date) - datetime.timedelta(days=1)).isoformat()) or {}
+            prev = [(before["date"] if before.get("high") is not None else date, {})]
+            lines.append(row_border(prev, [(date, day)], by_date, width, units))
+            bgs, specks = day_bgs(w, units, len(block)), day_specks(w, date, len(block))
+            lines += [(shade(text, bg_code(bg), width, sp), action)
+                      for (text, action), bg, sp in zip(block, bgs, specks)]
     return lines
 
 
@@ -3719,7 +3839,7 @@ class Ui:
             elif i == selected:
                 out.append(fit(f"{DIM}›{RESET}{text}", width))
             else:
-                out.append(fit(f" {text}", width))
+                out.append(edged(text, width))
         more = len(lines) - (self.offset[v] + height)
         if more > 0 and out:
             out[-1] = fit(f" {DIM}… {more} more below{RESET}", width)
@@ -4811,8 +4931,12 @@ def main():
     last_poll = 0
     code = {"stamp": code_stamp(), "pending": None}
     restarting = False
+    tint = None
     try:
         while True:
+            if (t := window_tint()) and t != tint:  # the window takes the temperature's colour
+                sys.stdout.write(t)
+                tint = t
             # Keypresses redraw immediately; the session list is re-polled
             # (kitty @ ls + git per tab) only every SESSION_REFRESH seconds.
             if time.time() - last_poll >= SESSION_REFRESH:
@@ -4855,7 +4979,7 @@ def main():
         pass
     finally:
         termios.tcsetattr(fd, termios.TCSADRAIN, saved)
-        sys.stdout.write("\033[?1006l\033[?1000l\033[?25h\033[H\033[2J")
+        sys.stdout.write("\033[?1006l\033[?1000l\033[?25h\033]111\007\033[H\033[2J")  # 111: the usual background
         sys.stdout.flush()
     if restarting:
         restart(ui)
