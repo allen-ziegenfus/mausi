@@ -2490,20 +2490,55 @@ WEEK_GRID_COL = 28  # more columns than the least only when each stays this wide
 WEEK_GRID_ROOM = 8  # another row of days goes below when this many lines are free
 
 
-def days_grid(days, by_date, width, height, now):
+def days_grid(days, by_date, width, height, now, units=None):
     """The zoomed Today's calendar: rows of days, as many as fill height lines.
     The first row is always whole; the last is cut to what is left."""
     n = max(WEEK_GRID_DAYS[0], min((width + 1) // (WEEK_GRID_COL + 3), WEEK_GRID_DAYS[1]))
-    out = week_grid(days[:n], by_date, width, now)
+    out = week_grid(days[:n], by_date, width, now, units=units)
     for i in range(n, len(days) - n + 1, n):  # whole rows only
         room = height - len(out) - 1
         if room < WEEK_GRID_ROOM:
             break
-        out += [("", None)] + week_grid(days[i:i + n], by_date, width, now, room)
+        out += [("", None)] + week_grid(days[i:i + n], by_date, width, now, room, units)
     return out
 
 
-def week_grid(cols, by_date, width, now, room=None):
+TEMP_BG = ((0, (60, 30, 110)), (20, (35, 55, 140)), (35, (25, 95, 135)), (50, (30, 110, 80)),
+           (65, (120, 115, 30)), (80, (160, 85, 20)), (95, (150, 30, 30)))  # (°F, dark background) anchors
+
+
+def temp_rgb(t, units):
+    """A background colour for a temperature: purple in deep cold through blue,
+    teal, green and yellow to red in the heat; dark enough for light text."""
+    f = t * 9 / 5 + 32 if units == "metric" else t
+    lo = max((a for a in TEMP_BG if a[0] <= f), default=TEMP_BG[0], key=lambda a: a[0])
+    hi = min((a for a in TEMP_BG if a[0] >= f), default=TEMP_BG[-1], key=lambda a: a[0])
+    k = 0 if hi[0] == lo[0] else (f - lo[0]) / (hi[0] - lo[0])
+    return tuple(x + (y - x) * k for x, y in zip(lo[1], hi[1]))
+
+
+def day_bgs(w, units, rows):
+    """A day column's background, row by row: the high's colour at the top
+    fading to the low's at the bottom; None for a day without a forecast."""
+    if w.get("high") is None:
+        return [None] * rows
+    top = temp_rgb(w["high"], units)
+    bottom = temp_rgb(w["low"] if w.get("low") is not None else w["high"], units)
+    out = []
+    for r in range(rows):
+        k = r / max(rows - 1, 1)
+        red, green, blue = (round(x + (y - x) * k) for x, y in zip(top, bottom))
+        out.append(f"\033[48;2;{red};{green};{blue}m")
+    return out
+
+
+def shade(s, bg, width):
+    """s on bg, filling width cells (bg comes back after every reset in s)."""
+    s = clip(s, width)
+    return bg + s.replace(RESET, RESET + bg) + " " * max(0, width - visible_len(s)) + RESET
+
+
+def week_grid(cols, by_date, width, now, room=None, units=None):
     """One row of the calendar: a column a day (date, weather, events).
     cols: [(date, {"events", "error"})]. room: at most that many lines; a day
     with more ends in "+N more"."""
@@ -2522,8 +2557,8 @@ def week_grid(cols, by_date, width, now, room=None):
         cell = [f"{BOLD}{YELLOW}Today {name}{RESET}" if date == today else f"{BOLD}{name}{RESET}"]
         if w.get("high") is not None:
             cell.append(f"{weather_icon(w.get('code'))} {BOLD}{_num(w.get('high'))}{RESET}/{_num(w.get('low'))}°"
-                        + (f" {CYAN}💧{pop}%{RESET}" if pop >= 20 else ""))
-            cell.append(f"{DIM}{w.get('sky', '')}{RESET}")
+                        + (f" 💧{BOLD}{pop}%{RESET}" if pop >= 20 else ""))
+            cell.append(w.get("sky", ""))
         else:
             cell += ["", ""]
         cell.append("─" * colw)
@@ -2556,10 +2591,12 @@ def week_grid(cols, by_date, width, now, room=None):
             cell = cell[:starts[cut]] + [f"{DIM}+{len(starts) - cut} more{RESET}"]
         grid.append(cell)
     rows = max(len(c) for c in grid)
+    bgs = [day_bgs(by_date.get(date) or {}, units, rows) for date, _ in cols]
     out = []
     for r in range(rows):
         sep = f"{DIM}─┼─{RESET}" if r == 3 else f" {DIM}│{RESET} "
-        out.append(("  " + sep.join(fit(c[r] if r < len(c) else "", colw) for c in grid), None))
+        out.append(("  " + sep.join(shade(c[r] if r < len(c) else "", bg[r], colw) if bg[r] else
+                                    fit(c[r] if r < len(c) else "", colw) for c, bg in zip(grid, bgs)), None))
     return out
 
 
@@ -2594,7 +2631,7 @@ def meeting_lines(detail=False, width=None):
         err = f" {RED}{data['error']}{RESET}" if data["error"] else ""
         lines = [(head + err, None)] + weather_lines
         # draw() keeps 4 lines for the header and the bottom edge
-        return lines + days_grid(cols, by_date, width, shutil.get_terminal_size().lines - 4 - len(lines), now)
+        return lines + days_grid(cols, by_date, width, shutil.get_terminal_size().lines - 4 - len(lines), now, units)
     if data["error"]:
         return [(f"{head} {RED}{data['error']}{RESET}", None)] + weather_lines
     if synced:
