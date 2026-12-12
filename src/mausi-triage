@@ -461,15 +461,17 @@ def merge(prev, new, now, sent=()):
     lists it again: it tends to re-list today's events as "news". A mail item
     they have replied to since leaves the list by itself."""
     done = {d["key"]: d["at"] for d in context.triage_done()}
-    kept = {}
+    kept, answered = {}, set()
     for i in prev.get("items") or []:
         seen = i.get("seen") or prev.get("at", now)
         key = context.triage_key(i)
-        if done.get(key, 0) < seen and not answered_since(i, sent):
+        if answered_since(i, sent):
+            answered.add(key)  # and Claude listing it again this run doesn't bring it back
+        elif done.get(key, 0) < seen:
             kept[key] = {**i, "first": i.get("first", seen), "seen": seen}
     for i in new or []:
         key = context.triage_key(i)
-        if key in done:
+        if key in done or key in answered:
             continue
         old = kept.get(key)
         kept[key] = {**i, "first": old["first"] if old else now, "seen": now}
