@@ -99,11 +99,35 @@ def mail_site(host):
     return ".".join(labels[-3:] if two_part else labels[-2:])
 
 
-def unsubscribe_offer(msg):
+def signed_unsubscribe(msg, server, site):
+    """Whether the sender's site signed the unsubscribe headers (RFC 8058): the
+    mail server ([mail] auth_server) found dmarc and dkim passing for it, and
+    each DKIM-Signature of that site covers List-Unsubscribe and
+    List-Unsubscribe-Post. Lets one click go to a mailing company's link
+    (SparkPost, Klaviyo …) the sender vouched for."""
+    sender = verified_sender(msg, server)
+    if not sender or mail_site(sender) != site:
+        return False
+    found = re.sub(r'"(?:\\.|[^"\\])*"', "", re.sub(r"\s+", " ", str((msg.get_all("Authentication-Results") or [""])[0])))
+    dkim = [p.strip().lower() for p in found.split(";") if p.strip().lower().startswith("dkim=")]
+    passed = [re.search(r"\bheader\.[id]=@?([a-z0-9.-]+)(?:\s|$)", d) for d in dkim if re.match(r"dkim=pass\b", d)]
+    if not any(m and mail_site(m.group(1)) == site for m in passed):
+        return False
+    signed = []
+    for sig in msg.get_all("DKIM-Signature") or []:
+        tags = dict(t.partition("=")[::2] for t in re.sub(r"\s+", "", str(sig)).lower().split(";") if "=" in t)
+        if mail_site(tags.get("d", "")) == site:
+            signed.append({"list-unsubscribe", "list-unsubscribe-post"} <= set(tags.get("h", "").split(":")))
+    return bool(signed) and all(signed)
+
+
+def unsubscribe_offer(msg, server=""):
     """The mail's web List-Unsubscribe link, as {"url", "host", "site", "ours",
     "one_click"}, or None. "ours": the link is on the sender's own site;
-    "one_click" (RFC 8058) only then. A mailto: link alone is no offer: mausi
-    doesn't send mail. (The dashboard uses this too, after its d.)"""
+    "one_click" (RFC 8058) only then, or when the sender's DKIM signature,
+    checked by server ([mail] auth_server), covers the unsubscribe headers. A
+    mailto: link alone is no offer: mausi doesn't send mail. (The dashboard
+    uses this too, after its d.)"""
     import email.utils
     import urllib.parse
     links = [re.sub(r"\s+", "", u) for u in re.findall(r"<([^>]*)>", str(msg.get("List-Unsubscribe", "") or ""))]
@@ -119,12 +143,12 @@ def unsubscribe_offer(msg):
     ours = host == site or host.endswith("." + site)
     post = re.sub(r"\s+", "", str(msg.get("List-Unsubscribe-Post", "") or "")).lower()
     return {"url": url, "host": host, "site": site, "ours": ours,
-            "one_click": ours and post == "list-unsubscribe=one-click"}
+            "one_click": post == "list-unsubscribe=one-click" and (ours or signed_unsubscribe(msg, server, site))}
 
 
 def unsubscribe_question(offer):
     how = "one click" if offer["one_click"] else "opens its page in the browser"
-    if not offer["ours"]:
+    if not offer["ours"] and not offer["one_click"]:
         how += f"; the link goes to {offer['host']}, not {offer['site']}"
     return f"Deleted. Also unsubscribe from {offer['site']} ({how})?"
 
@@ -600,6 +624,7 @@ def main():
     i = argv.index("--")
     ap = argparse.ArgumentParser()
     ap.add_argument("--render", default="", help="the render command (mausi's [mail] render)")
+    ap.add_argument("--auth-server", default="", help="mausi's [mail] auth_server, for one-click unsubscribe")
     ap.add_argument("message_id", nargs="?")
     ap.add_argument("--id", help="the mail's Message-ID (also as the argument; --id= when it starts with -)")
     a = ap.parse_args(argv[:i])
@@ -621,7 +646,7 @@ def main():
 
     actions = {"delete": delete}
     try:
-        offer = unsubscribe_offer(msg)
+        offer = unsubscribe_offer(msg, a.auth_server)
     except Exception:  # noqa: BLE001 - an odd header mustn't stop the mail from showing
         offer = None
     if offer:

@@ -216,7 +216,9 @@ def cmd_mail(args):
     what, rest = (args[0], args[1:]) if args else ("inbox", [])
     if what == "cleanup":
         render = cfg.get("mail", "render")
-        return subprocess.run([os.path.join(HERE, "mausi-mail-cleanup"), *(["--render", render] if render else []), "--", *cmd]).returncode
+        auth = cfg.get("mail", "auth_server")
+        return subprocess.run([os.path.join(HERE, "mausi-mail-cleanup"), *(["--render", render] if render else []),
+                               *([f"--auth-server={auth}"] if auth else []), "--", *cmd]).returncode
     number = None
     if what == "links" and "--open" in rest:
         i = rest.index("--open")

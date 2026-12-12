@@ -35,6 +35,7 @@ view = importlib.util.module_from_spec(importlib.util.spec_from_loader("mausi_ma
 loader.exec_module(view)
 
 KEEP_DAYS = 30
+AUTH_SERVER = ""  # --auth-server: [mail] auth_server, for one-click unsubscribe
 BOLD, DIM, YELLOW, REVERSE, RESET = "\033[1m", "\033[2m", "\033[1;33m", "\033[7m", "\033[0m"
 
 
@@ -177,7 +178,7 @@ class Cleanup:
             return None
         try:
             r = subprocess.run(self.mail_cmd + [f"--raw={m['id']}"], capture_output=True, timeout=30)
-            return view.unsubscribe_offer(email.message_from_bytes(r.stdout, policy=email.policy.compat32))
+            return view.unsubscribe_offer(email.message_from_bytes(r.stdout, policy=email.policy.compat32), AUTH_SERVER)
         except Exception:  # noqa: BLE001 - the delete still counts
             return None
 
@@ -185,7 +186,8 @@ class Cleanup:
         viewer = os.path.join(os.path.dirname(os.path.realpath(__file__)), "mausi-mail-view")
         self.scr.__exit__()
         try:
-            subprocess.run([viewer, *(["--render", self.render] if self.render else []), f"--id={m['id']}", "--", *self.mail_cmd])
+            subprocess.run([viewer, *(["--render", self.render] if self.render else []),
+                            *([f"--auth-server={AUTH_SERVER}"] if AUTH_SERVER else []), f"--id={m['id']}", "--", *self.mail_cmd])
         finally:
             self.scr.__enter__()
 
@@ -245,7 +247,10 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--render", default="", help="the render command (mausi's [mail] render)")
     ap.add_argument("--sender", default="", help="start with this address's mails")
+    ap.add_argument("--auth-server", default="", help="mausi's [mail] auth_server, for one-click unsubscribe")
     a = ap.parse_args(argv[:i])
+    global AUTH_SERVER
+    AUTH_SERVER = a.auth_server
     mail_cmd = argv[i + 1:]
     print("reading the Inbox … (the first time takes a while)", flush=True)
     r = subprocess.run(mail_cmd + ["--senders"] + ([f"--also-from={a.sender}"] if a.sender else []), capture_output=True, text=True)

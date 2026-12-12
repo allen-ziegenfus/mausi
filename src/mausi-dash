@@ -4383,7 +4383,8 @@ def view_mail(message_id):
     fetched again once it's closed (it may have been deleted)."""
     viewer = os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), "bin", "mausi-mail-view")
     render = ["--render", shlex.join(RENDER_CMD)] if RENDER_CMD else []
-    r = subprocess.run(["kitty", "@", "launch", "--type=overlay", "--title", "mail", viewer, *render, f"--id={message_id}",
+    auth = [f"--auth-server={cfg.get('mail', 'auth_server')}"] if cfg.get("mail", "auth_server") else []
+    r = subprocess.run(["kitty", "@", "launch", "--type=overlay", "--title", "mail", viewer, *render, *auth, f"--id={message_id}",
                         "--", *MAIL_CMD],
                        capture_output=True, text=True)
     window = r.stdout.strip()
@@ -4403,7 +4404,8 @@ def open_cleanup(sender=""):
     a kitty overlay; on a mail it starts with that sender's mails."""
     script = os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), "bin", "mausi-mail-cleanup")
     render = ["--render", shlex.join(RENDER_CMD)] if RENDER_CMD else []
-    r = subprocess.run(["kitty", "@", "launch", "--type=overlay", "--title", "mail cleanup", script, *render,
+    auth = [f"--auth-server={cfg.get('mail', 'auth_server')}"] if cfg.get("mail", "auth_server") else []
+    r = subprocess.run(["kitty", "@", "launch", "--type=overlay", "--title", "mail cleanup", script, *render, *auth,
                         *([f"--sender={sender}"] if sender else []), "--", *MAIL_CMD],
                        capture_output=True, text=True)
     window = r.stdout.strip()
@@ -4454,7 +4456,7 @@ def unsubscribe_offer(message_id):
     if r.returncode != 0 or not r.stdout:
         return None
     head = email.parser.BytesHeaderParser(policy=email.policy.compat32).parsebytes(r.stdout)
-    return viewer_module().unsubscribe_offer(head)
+    return viewer_module().unsubscribe_offer(head, cfg.get("mail", "auth_server"))
 
 
 def unsubscribe_in_background(ui, wakes, offer):
