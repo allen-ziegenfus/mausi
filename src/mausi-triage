@@ -441,17 +441,31 @@ def on_list(items):
                         for i in items])
 
 
-def merge(prev, new, now):
+def answered_since(item, sent):
+    """Whether a mail item is about a mail they have replied to since it was
+    first listed: its ref is the mail's subject, and a sent mail has that
+    subject (Re:/AW: left off)."""
+    subject, first = thread_subject(item.get("ref")), item.get("first")
+    if item.get("source") != "mail" or not subject or not first:
+        return False
+    # both sides local "YYYY-MM-DDTHH:MM", as in replied(), so strings compare in order
+    since = time.strftime("%Y-%m-%dT%H:%M", time.localtime(first))
+    return any(
+        thread_subject(s.get("subject")) == subject and str(s.get("date", "")) >= since for s in sent)
+
+
+def merge(prev, new, now, sent=()):
     """The kept list: earlier items not marked done since they were last
     listed, updated by this run's items (matched by source and ref). An item
     marked done stays off while the done mark lasts (3 days), even if Claude
-    lists it again: it tends to re-list today's events as "news"."""
+    lists it again: it tends to re-list today's events as "news". A mail item
+    they have replied to since leaves the list by itself."""
     done = {d["key"]: d["at"] for d in context.triage_done()}
     kept = {}
     for i in prev.get("items") or []:
         seen = i.get("seen") or prev.get("at", now)
         key = context.triage_key(i)
-        if done.get(key, 0) < seen:
+        if done.get(key, 0) < seen and not answered_since(i, sent):
             kept[key] = {**i, "first": i.get("first", seen), "seen": seen}
     for i in new or []:
         key = context.triage_key(i)
@@ -509,14 +523,15 @@ def main(args):
         return 1
     text = digest(doc)
     found = new_links(doc)
+    sent = ((doc.get("sources", {}).get("mail") or {}).get("data") or {}).get("sent") or []
     if "--digest" in args:
-        print(text + links_part(found) + on_list(merge(previous(), [], time.time())))
+        print(text + links_part(found) + on_list(merge(previous(), [], time.time(), sent)))
         return 0
     # The hash leaves out the kept list: a run changes it, and that alone is no news.
     stamp = hashlib.sha256(text.encode()).hexdigest()[:16]
     prev = previous()
     now = time.time()
-    kept = merge(prev, [], now)
+    kept = merge(prev, [], now, sent)
     if "--force" not in args and prev.get("input") == stamp and not prev.get("error") and not found:
         return 0
     if not text.strip() and not found:
@@ -526,7 +541,7 @@ def main(args):
     answer, cost, error = ask(text + links_part(found) + on_list(kept))
     result = {"at": now, "input": stamp, "model": model(), "cost": cost, "error": error,
               "summary": (answer or {}).get("summary") or prev.get("summary", ""),
-              "items": merge(prev, (answer or {}).get("items"), now),
+              "items": merge(prev, (answer or {}).get("items"), now, sent),
               "links": merge_links(prev, found, (answer or {}).get("links"), now)}
     save(result)
     if found and answer:
