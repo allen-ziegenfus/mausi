@@ -104,7 +104,10 @@ def signed_unsubscribe(msg, server, site):
     mail server ([mail] auth_server) found dmarc and dkim passing for it, and
     each DKIM-Signature of that site covers List-Unsubscribe and
     List-Unsubscribe-Post. Lets one click go to a mailing company's link
-    (SparkPost, Klaviyo …) the sender vouched for."""
+    (SparkPost, Klaviyo …) the sender vouched for. Each header only once: a
+    signature covers the bottom copy, and the offer reads the top one."""
+    if any(len(msg.get_all(h) or []) != 1 for h in ("List-Unsubscribe", "List-Unsubscribe-Post")):
+        return False
     sender = verified_sender(msg, server)
     if not sender or mail_site(sender) != site:
         return False
