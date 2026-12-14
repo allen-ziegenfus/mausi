@@ -85,6 +85,8 @@ forward_name = ""                # who that is ("waiting on <name>", the stage l
 calendar = ""                    # prints today's meetings as JSON; an optional YYYY-MM-DD argument for another day
 weather = ""                     # big weather changes at the top of Today and for triage; z on Today shows the forecast, e.g.
                                  # "~/mausi/bin/mausi-weather --lat 52.52 --lon 13.40 --units metric"
+word = ""                        # a word of the day on Today, Enter shows it; e.g. "~/mausi/bin/mausi-word --langs de,es"
+                                 # (claude -p once a day, then Wiktionary)
 mail = ""                        # prints unread mail as JSON
 mail_open = ""                   # opens one mail; {id} becomes its Message-ID
 reminders = ""                   # prints open reminders/to-dos as JSON ({"items": [...]}; see the README)

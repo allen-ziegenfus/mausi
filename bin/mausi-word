@@ -1,0 +1,218 @@
+#!/usr/bin/env python3
+"""mausi-word: a word of the day, for mausi's [commands] word.
+Python 3.9+, standard library only; needs the claude CLI.
+
+    mausi-word [--langs de,es] [--level "advanced beginner (A2-B1)"]
+               [--model sonnet] [--no-check] [--new]
+
+Once a day, `claude -p` (no tools) picks an English word that would interest a
+reader with a large vocabulary, and for each language in --langs a simpler
+word on the same theme for a learner at --level, each with definitions and
+examples. Each learner word is then looked up on Wiktionary; a word Wiktionary
+doesn't have in that language is asked for again once, and marked unchecked
+if the second one isn't there either. The day's word is kept in
+~/.cache/mausi/word/YYYY-MM-DD.json and printed from there until the next day;
+earlier days' words are not picked again. --new picks today's again.
+
+Prints {"date", "theme", "en": {"word", "pron", "pos", "definition", "origin",
+"examples": [str]}, "related": [{"lang", "word", "article", "pos",
+"definition", "definition_en", "examples": [{"text", "en"}], "checked",
+"wiktionary", "gloss"}]}; "checked" is true when Wiktionary has the word in
+that language (null with --no-check), "gloss" its first English definition there.
+"""
+import argparse
+import datetime
+import glob
+import html
+import json
+import os
+import re
+import subprocess
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+
+CACHE = os.path.expanduser("~/.cache/mausi/word")
+HISTORY = 365  # days of earlier words the prompt lists, so none comes back
+WIKT = "https://en.wiktionary.org/api/rest_v1/page/definition/"
+AGENT = "mausi-word/1.0 (word of the day)"
+
+PROMPT = """You pick a word of the day for a language-loving reader.
+
+1. An English word that would interest a native speaker with an advanced
+   vocabulary: real and in good dictionaries, but not one of the overused
+   "favourite words" (no serendipity, petrichor, defenestration, sonder or
+   other invented ones). Vary the field (nature, law, music, food, crafts,
+   science, emotions, old trades, ...) and the part of speech. Give its
+   pronunciation (IPA), part of speech, a clear definition, a short note on
+   its origin, and two natural example sentences.
+2. Name its theme in a few words (the idea or field it belongs to).
+3. For each language asked for: ONE word on that theme for a learner at the
+   level given. Not a translation of the English word (rare words rarely have
+   one), but a simpler, useful, everyday word from the same idea that a learner
+   at that level should learn next. A single dictionary headword (the lemma):
+   no phrase, no inflected form, no article inside "word". Give the article
+   for nouns ("der"/"die"/"das", "el"/"la"; "" otherwise), the part of speech,
+   a short simple definition in that language (words the learner knows), the
+   same in English, and two short example sentences at the learner's level
+   with English translations. Be careful with genders and spelling.
+Use the language codes given for "lang". Answer only with the JSON asked for."""
+
+SCHEMA = {
+    "type": "object",
+    "properties": {
+        "theme": {"type": "string"},
+        "en": {"type": "object", "properties": {
+            "word": {"type": "string"}, "pron": {"type": "string"}, "pos": {"type": "string"},
+            "definition": {"type": "string"}, "origin": {"type": "string"},
+            "examples": {"type": "array", "items": {"type": "string"}}},
+            "required": ["word", "pron", "pos", "definition", "origin", "examples"]},
+        "related": {"type": "array", "items": {"type": "object", "properties": {
+            "lang": {"type": "string"}, "word": {"type": "string"}, "article": {"type": "string"},
+            "pos": {"type": "string"}, "definition": {"type": "string"}, "definition_en": {"type": "string"},
+            "examples": {"type": "array", "items": {"type": "object", "properties": {
+                "text": {"type": "string"}, "en": {"type": "string"}}, "required": ["text", "en"]}}},
+            "required": ["lang", "word", "article", "pos", "definition", "definition_en", "examples"]}},
+    },
+    "required": ["theme", "en", "related"],
+}
+
+
+def earlier_words(today):
+    """The English words of earlier days, newest first."""
+    words = []
+    for path in sorted(glob.glob(os.path.join(CACHE, "????-??-??.json")), reverse=True):
+        if os.path.basename(path)[:10] >= today:
+            continue
+        try:
+            with open(path) as f:
+                words.append(json.load(f)["en"]["word"])
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+        if len(words) >= HISTORY:
+            break
+    return words
+
+
+def ask(text, model):
+    """Claude's answer as a dict; raises RuntimeError."""
+    os.makedirs(CACHE, exist_ok=True)
+    env = {k: v for k, v in os.environ.items() if not k.startswith("KITTY_")}
+    cmd = ["claude", "-p", "--model", model, "--output-format", "json",
+           "--tools", "", "--strict-mcp-config", "--setting-sources", "",
+           "--no-session-persistence", "--json-schema", json.dumps(SCHEMA),
+           "--system-prompt", PROMPT]
+    try:
+        r = subprocess.run(cmd, input=text, capture_output=True, text=True, timeout=240, cwd=CACHE, env=env)
+        res = json.loads(r.stdout)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise RuntimeError(f"claude failed: {e}") from e
+    except ValueError as e:
+        raise RuntimeError(f"claude failed: {(r.stderr or r.stdout)[:200]}") from e
+    answer = res.get("structured_output")
+    if answer is None:
+        try:
+            answer = json.loads(res.get("result") or "")
+        except ValueError as e:
+            raise RuntimeError(f"no answer: {str(res.get('result'))[:200]}") from e
+    return answer
+
+
+def strip_html(text):
+    return html.unescape(re.sub(r"<[^>]+>", "", text or "")).strip()
+
+
+def wiktionary(word, lang):
+    """(found, url, first English gloss) for word in lang; found is None when
+    Wiktionary couldn't be reached."""
+    title = word.strip().replace(" ", "_")
+    url = "https://en.wiktionary.org/wiki/" + urllib.parse.quote(title) + f"#{lang}"
+    req = urllib.request.Request(WIKT + urllib.parse.quote(title, safe=""), headers={"User-Agent": AGENT})
+    try:
+        with urllib.request.urlopen(req, timeout=15) as r:
+            data = json.load(r)
+    except urllib.error.HTTPError as e:
+        return (False if e.code == 404 else None), url, ""
+    except (OSError, ValueError):
+        return None, url, ""
+    entries = data.get(lang) or []
+    for entry in entries:
+        for d in entry.get("definitions") or []:
+            gloss = strip_html(d.get("definition"))
+            if gloss:
+                return True, url, gloss
+    return bool(entries), url, ""
+
+
+def check(related):
+    """Look each learner word up; returns the ones Wiktionary doesn't have."""
+    missing = []
+    for r in related:
+        found, url, gloss = wiktionary(r.get("word", ""), r.get("lang", ""))
+        r.update(checked=found, wiktionary=url, gloss=gloss)
+        if found is False:
+            missing.append(r)
+    return missing
+
+
+def pick(today, langs, level, model, verify):
+    seen = earlier_words(today)
+    text = (f"Today is {today}. Languages: {', '.join(langs)}. Learner level: {level}.\n"
+            + (f"Words already used (pick none of these): {', '.join(seen)}\n" if seen else ""))
+    word = ask(text, model)
+    word["related"] = [r for r in word.get("related") or [] if r.get("lang") in langs]
+    if not verify:
+        for r in word["related"]:
+            r.update(checked=None, wiktionary="", gloss="")
+        return word
+    missing = check(word["related"])
+    if missing:  # once more, for those languages only, on the same theme
+        names = ", ".join(f"{r['lang']}: {r['word']}" for r in missing)
+        again = ask(text + f"\nThe English word is '{word['en']['word']}' (theme: {word['theme']}); keep both. "
+                    f"Wiktionary has no entry for {names}: give another learner word for "
+                    f"{', '.join(r['lang'] for r in missing)} only, a common dictionary headword.", model)
+        fresh = {r.get("lang"): r for r in again.get("related") or []}
+        for i, r in enumerate(word["related"]):
+            if r in missing and r["lang"] in fresh:
+                replacement = fresh[r["lang"]]
+                found, url, gloss = wiktionary(replacement.get("word", ""), r["lang"])
+                if found is not False:  # unreachable keeps it, unchecked
+                    word["related"][i] = dict(replacement, checked=found, wiktionary=url, gloss=gloss)
+    return word
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    p.add_argument("--langs", default="de,es", help="learner languages, Wiktionary codes (default de,es)")
+    p.add_argument("--level", default="advanced beginner (A2-B1)")
+    p.add_argument("--model", default="sonnet")
+    p.add_argument("--no-check", action="store_true", help="don't look the words up on Wiktionary")
+    p.add_argument("--new", action="store_true", help="pick today's word again")
+    a = p.parse_args()
+    today = datetime.date.today().isoformat()
+    path = os.path.join(CACHE, today + ".json")
+    if not a.new:
+        try:
+            with open(path) as f:
+                print(f.read())
+            return
+        except OSError:
+            pass
+    langs = [x.strip() for x in a.langs.split(",") if x.strip()]
+    try:
+        word = pick(today, langs, a.level, a.model, not a.no_check)
+    except RuntimeError as e:
+        print(f"mausi-word: {e}", file=sys.stderr)
+        sys.exit(1)
+    word["date"] = today
+    out = json.dumps(word, ensure_ascii=False, indent=1)
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        f.write(out)
+    os.replace(tmp, path)
+    print(out)
+
+
+if __name__ == "__main__":
+    main()

@@ -199,6 +199,7 @@ meetings_tomorrow = {"events": []}
 meetings_week = {}  # zoomed Today: date -> {"events", "error"}, the 5 days after tomorrow
 meetings_later = {}  # the same for the two weeks after those
 weather = {"alerts": []}  # [commands] weather: big changes today and tomorrow
+word = None  # [commands] word: today's word of the day (mausi-word's JSON)
 mail = None  # the mail command's output: Inbox mail (all of it in zoom, unread otherwise)
 projects_data = None  # the projects source: {"groups": [{"name", "projects": [...]}]}
 PROJECTS_MAX = 6  # rows per group in the dashboard; zoom shows them all
@@ -2707,6 +2708,41 @@ def window_tint():
     return f"\033]11;#{r:02x}{g:02x}{b:02x}\007"
 
 
+def word_text(w):
+    """The word of the day in full, for its detail box."""
+    en = w.get("en") or {}
+    out = [f"{en.get('word', '')}  {en.get('pron', '')}  · {en.get('pos', '')}", f"  {en.get('definition', '')}"]
+    out += [f"  • {x}" for x in en.get("examples") or [] if isinstance(x, str)]
+    if en.get("origin"):
+        out.append(f"  Origin: {en['origin']}")
+    for r in w.get("related") or []:
+        if not isinstance(r, dict):
+            continue
+        mark = {True: "✓ Wiktionary", False: "⚠ not on Wiktionary", None: "unchecked"}.get(r.get("checked"))
+        out += ["", f"{(r.get('lang') or '').upper()}  {' '.join(x for x in (r.get('article'), r.get('word')) if x)}"
+                f"  · {r.get('pos', '')}  · {mark}",
+                f"  {r.get('definition', '')} — {r.get('definition_en', '')}"]
+        out += [f"  • {x.get('text', '')} — {x.get('en', '')}" for x in r.get("examples") or [] if isinstance(x, dict)]
+        if r.get("gloss"):
+            out.append(f"  Wiktionary: {r['gloss']}")
+    return "\n".join(out)
+
+
+def word_line(w):
+    """Today's one line: "📖 estovers · DE heizen · ES la leña  firewood and keeping warm"; Enter shows it all."""
+    if not w:
+        return []
+    bits = [f"{BOLD}{(w.get('en') or {}).get('word', '')}{RESET}"]
+    for r in w.get("related") or []:
+        if isinstance(r, dict):
+            warn = f"{YELLOW}?{RESET}" if r.get("checked") is False else ""
+            bits.append(f"{DIM}{(r.get('lang') or '').upper()}{RESET} {' '.join(x for x in (r.get('article'), r.get('word')) if x)}{warn}")
+    text = word_text(w)
+    action = {"peek": True, "detail": (f"Word of the day · {w.get('theme', '')}", text),
+              "copy": text, "copy_name": "word of the day"}
+    return [(f"  📖 {' · '.join(bits)}  {DIM}{(w.get('theme') or '').lower()}{RESET}", action)]
+
+
 def today_band(lines, today, units, width):
     """The zoomed Today's top (header, alerts, hours) on today's high's colour,
     so the colours run unbroken from the top of the window."""
@@ -2740,6 +2776,7 @@ def meeting_lines(detail=False, width=None):
         data, later, week, alerts = meetings, meetings_tomorrow, meetings_week, weather.get("alerts") or []
         beyond = meetings_later
         days, units, hours = weather.get("days") or [], weather.get("units"), weather.get("hours") or []
+        today_word = word
     now = time.time()
     synced = data.get("synced")
     today = next((d for d in days if isinstance(d, dict) and d.get("date") == time.strftime("%Y-%m-%d")), None)
@@ -2752,6 +2789,7 @@ def meeting_lines(detail=False, width=None):
             weather_lines.append((f"  {mark} {color}{a.get('text', '')}{RESET}", None))
     if not detail:  # the next few days at a glance (zoomed, the agenda shows each)
         weather_lines += outlook_line(days, units)
+    weather_lines += word_line(today_word)
     if detail and hours:  # zoomed (z): the next 24 hours, then the calendar
         weather_lines += hour_strip(hours, units) + [("", None)]
     by_date = {d.get("date"): d for d in days if isinstance(d, dict)}
@@ -4861,7 +4899,7 @@ class Wake:
 
 def on_context(name, entry):
     """A source has new data: hand it to the section globals the views read."""
-    global work_data, infra_data, mail, reminders, projects_data, meetings, meetings_tomorrow, meetings_week, weather
+    global work_data, infra_data, mail, reminders, projects_data, meetings, meetings_tomorrow, meetings_week, weather, word
     global meetings_later
     data, error = entry.get("data"), entry.get("error")
     with lock:
@@ -4883,6 +4921,9 @@ def on_context(name, entry):
         elif name == "weather":
             if isinstance(data, dict):  # a failed fetch keeps the last alerts
                 weather = data
+        elif name == "word":
+            if isinstance(data, dict) and isinstance(data.get("en"), dict):  # a failed run keeps the last word
+                word = data
         elif name == "calendar_later":
             meetings_later = {k: v for k, v in (data or {}).items() if isinstance(v, dict)}
         elif name == "calendar":

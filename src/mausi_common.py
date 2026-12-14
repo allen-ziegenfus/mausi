@@ -127,6 +127,7 @@ DEFAULTS = {
     "commands": {
         "calendar": "",                     # prints today's meetings as JSON (optional arg: YYYY-MM-DD)
         "weather": "",                      # prints {"alerts": [{"text"}]} for big changes (e.g. bin/mausi-weather)
+        "word": "",                         # prints a word of the day as JSON (e.g. bin/mausi-word)
         "mail": "",                         # prints unread mail as JSON
         "mail_open": "",                    # opens one mail; {id} is replaced with its Message-ID
         "reminders": "",                    # prints open reminders/to-dos as JSON ({"items": [...]}); --complete ID marks

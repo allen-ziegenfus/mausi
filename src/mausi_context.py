@@ -43,6 +43,7 @@ BOARD_URL = cfg.get("board", "url").rstrip("/")
 JIRA_SITE = cfg.get("jira", "site").rstrip("/")
 CALENDAR_CMD = shlex.split(os.path.expanduser(cfg.get("commands", "calendar")))
 WEATHER_CMD = shlex.split(os.path.expanduser(cfg.get("commands", "weather")))
+WORD_CMD = shlex.split(os.path.expanduser(cfg.get("commands", "word")))
 MAIL_CMD = shlex.split(os.path.expanduser(cfg.get("commands", "mail")))
 REMINDERS_CMDS = cfg.reminders_commands()
 MAIL_SYNC_CMD = shlex.split(os.path.expanduser(cfg.get("mail", "sync")))
@@ -313,6 +314,14 @@ def fetch_weather(hard=False):
         return cfg.clean(json.loads(run(WEATHER_CMD, 60) or "")), None
     except (TypeError, json.JSONDecodeError):
         return None, f"{WEATHER_CMD[0]} failed"
+
+
+def fetch_word(hard=False):
+    """The word command's output: today's word (the command keeps it for the day)."""
+    try:
+        return cfg.clean(json.loads(run(WORD_CMD, 600) or "")), None
+    except (TypeError, json.JSONDecodeError):
+        return None, f"{WORD_CMD[0]} failed"
 
 
 def kubectl_json(*args):
@@ -586,6 +595,7 @@ SOURCES = {
     "calendar": (fetch_calendar, 120, bool(CALENDAR_CMD)),
     "calendar_later": (fetch_calendar_later, 1800, bool(CALENDAR_CMD)),  # a command a day: seldom
     "weather": (fetch_weather, 1800, bool(WEATHER_CMD)),  # forecasts change slowly
+    "word": (fetch_word, 900, bool(WORD_CMD)),  # cached for the day: a new one soon after midnight
     "reminders": (fetch_reminders, 120, bool(REMINDERS_CMDS)),
     "mail_sync": (fetch_mail_sync, 300, bool(MAIL_SYNC_CMD)),
     "projects": (fetch_projects, 60, bool(cfg.config().get("projects"))),
