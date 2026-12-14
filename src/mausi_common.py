@@ -386,7 +386,7 @@ def reminders_commands():
 # The dashboard's own sections; a [sections.<key>] with one of these names is ignored.
 BUILTIN_SECTIONS = frozenset({"you", "today", "standup", "needs", "links", "reminders", "sessions", "projects", "pinned", "tasks",
                               "docker", "kube", "slack", "notifications", "mail", "notes", "prs", "boards", "jira",
-                              "jira_created", "recent"})
+                              "jira_created", "recent", "word"})
 
 
 SECTION_PROBLEMS = []  # [sections] entries custom_sections() had to leave out

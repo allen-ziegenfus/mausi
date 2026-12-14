@@ -21,7 +21,7 @@ github_user = ""                 # your GitHub login, for the PR lists
 # (zoom with z still shows all). A view left out keeps its default; a section
 # left out of a view you set isn't shown, and one you move to the other view
 # leaves that view's default. Sections whose source isn't set up stay hidden.
-# Sections: you today standup needs reminders sessions projects pinned tasks
+# Sections: you today word standup needs reminders sessions projects pinned tasks
 # docker kube slack notifications mail notes prs boards jira jira_created recent
 # {name = "...", hidden = true} keeps a section's place but doesn't show it.
 # ! in the dashboard edits the layout on screen; what it saves (in
@@ -85,7 +85,7 @@ forward_name = ""                # who that is ("waiting on <name>", the stage l
 calendar = ""                    # prints today's meetings as JSON; an optional YYYY-MM-DD argument for another day
 weather = ""                     # big weather changes at the top of Today and for triage; z on Today shows the forecast, e.g.
                                  # "~/mausi/bin/mausi-weather --lat 52.52 --lon 13.40 --units metric"
-word = ""                        # a word of the day on Today, Enter shows it; e.g. "~/mausi/bin/mausi-word --langs de,es"
+word = ""                        # the Word of the day section (z for more); e.g. "~/mausi/bin/mausi-word --langs de,es"
                                  # (claude -p once a day, then Wiktionary)
 mail = ""                        # prints unread mail as JSON
 mail_open = ""                   # opens one mail; {id} becomes its Message-ID
