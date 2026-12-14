@@ -5,8 +5,8 @@ Python 3.9+, standard library only; needs the claude CLI.
     mausi-word [--langs de,es] [--level "advanced beginner (A2-B1)"]
                [--model sonnet] [--no-check] [--new]
 
-Once a day, `claude -p` (no tools) picks an English word that would interest a
-reader with a large vocabulary, and for each language in --langs a simpler
+Once a day, `claude -p` (no tools) picks an English word at an advanced
+high-school level, and for each language in --langs a simpler
 word on the same theme for a learner at --level, each with definitions and
 examples. Each learner word is then looked up on Wiktionary; a word Wiktionary
 doesn't have in that language is asked for again once, and marked unchecked
@@ -40,11 +40,12 @@ AGENT = "mausi-word/1.0 (word of the day)"
 
 PROMPT = """You pick a word of the day for a language-loving reader.
 
-1. An English word that would interest a native speaker with an advanced
-   vocabulary: real and in good dictionaries, but not one of the overused
-   "favourite words" (no serendipity, petrichor, defenestration, sonder or
-   other invented ones). Vary the field (nature, law, music, food, crafts,
-   science, emotions, old trades, ...) and the part of speech. Give its
+1. An English word at the level of an advanced high-school student's
+   vocabulary (the kind met in good novels, essays and journalism): useful
+   in everyday educated speech and writing today, not technical, legal,
+   historical, archaic or obscure, and
+   not one of the overused "favourite words" (no serendipity, petrichor,
+   defenestration or invented ones). Vary the field and the part of speech. Give its
    pronunciation (IPA), part of speech, a clear definition, a short note on
    its origin, and two natural example sentences.
 2. Name its theme in a few words (the idea or field it belongs to).
