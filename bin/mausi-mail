@@ -28,6 +28,7 @@ subject, recipients, hashed thread ids), so a mail already answered shows.
     mausi-mail ... --senders --also-from ADDRESS  # and that sender's mails in the other folders
     mausi-mail ... --trash-from ADDRESS  # move that sender's Inbox mails whose Message-IDs are on
                                          # stdin, one a line, to the trash; starred ones only with --starred
+                                         # (--also-in FOLDER, repeatable: that folder's too)
 
 With --local CMD, a local copy of the mail answers --search and --raw (kept
 up to date by something else, e.g. mausi's [mail] sync), when it's there;
@@ -568,7 +569,8 @@ def senders(maildir, also="", skip=SKIP_LOCAL):
     "subject", "size", "starred", "keep", "list"}]}]}: the Inbox of the local
     copy (not its subfolders), newest mail first. written: I've sent that
     address mail. With also (an address), its mails in the other folders too
-    (not skip's, nor Sent), as its "elsewhere", each with its "folder". Headers are kept in SENDERS_CACHE, as only new mails need reading."""
+    (not skip's, nor Sent), as its "elsewhere", each with its "folder" (shown)
+    and "box" (the folder's whole name, for --also-in). Headers are kept in SENDERS_CACHE, as only new mails need reading."""
     sent = next((os.path.join(maildir, n) for n in sorted(os.listdir(maildir))
                  if re.fullmatch(r"(?i)sent( items| messages| mail)?|gesendet(e( objekte| elemente)?)?|envoy[ée]s", n)), None)
     if not sent:  # nobody would be protected
@@ -615,7 +617,8 @@ def senders(maildir, also="", skip=SKIP_LOCAL):
                 if m["addr"] == also and m["id"]:
                     name = m["name"]
                     elsewhere.append({**{k: m[k] for k in ("id", "date", "subject", "size", "list")},
-                                      "starred": False, "keep": False, "folder": folder.replace("INBOX/", "", 1)})
+                                      "starred": False, "keep": False, "folder": folder.replace("INBOX/", "", 1),
+                                      "box": folder})
         if elsewhere:
             s = out.setdefault(also, {"addr": also, "name": name, "written": also in written, "messages": []})
             s["elsewhere"] = elsewhere
@@ -629,14 +632,35 @@ def senders(maildir, also="", skip=SKIP_LOCAL):
     return {"senders": list(out.values())}
 
 
-def trash_from(imap, address, wanted, starred=False):
-    """Move the Inbox mails from address whose id is in wanted to the trash.
-    Sender, id and star are checked on the server's own copy of each mail."""
+def trash_from(imap, address, wanted, starred=False, also=()):
+    """Move the mails from address whose id is in wanted to the trash: those
+    in the Inbox, and in the folders named in also (names as text). Sender,
+    id and star are checked on the server's own copy of each mail."""
     if not re.fullmatch(r"[^\s\x00-\x1f\x7f-\uffff\"\\()<>{}%*]+", address):
         raise SystemExit(f"can't search for the address {address!r}")
     trash = trash_folder(imap)
-    if imap.select("INBOX")[0] != "OK":
-        raise SystemExit("can't open the Inbox")
+    by_text = {t: n for n, t, _ in folders(imap)}
+    boxes = ["INBOX"]
+    for t in also:
+        if t not in by_text:
+            raise SystemExit(f"no folder {t!r} on the server")
+        if by_text[t] == trash:
+            raise SystemExit(f"{t} is the trash")
+        if by_text[t] not in boxes:
+            boxes.append(by_text[t])
+    moved, kept, ids, error = 0, 0, set(), ""
+    for box in boxes:
+        if imap.select(box)[0] != "OK":
+            raise SystemExit(f"can't open {utf7_name(box.strip(chr(34)))}")
+        m, k, got, error = trash_in(imap, address, wanted, starred, trash)
+        moved, kept, ids = moved + m, kept + k, ids | got
+        if error:
+            break
+    return {"moved": moved, "starred": kept, "missing": len(wanted - ids), "error": error}
+
+
+def trash_in(imap, address, wanted, starred, trash):
+    """trash_from in the selected folder: (moved, starred kept, ids seen, error)."""
     _, data = imap.uid("search", None, "FROM", f'"{address}"')
     uids = data[0].split() if data and data[0] else []
     found, kept, ids = [], 0, set()
@@ -669,7 +693,7 @@ def trash_from(imap, address, wanted, starred=False):
             error = f"stopped: {data}"[:200]
             break
         moved += len(batch)
-    return {"moved": moved, "starred": kept, "missing": len(wanted - ids), "error": error}
+    return moved, kept, ids, error
 
 
 def act(imap, a):
@@ -714,6 +738,8 @@ def main():
     one.add_argument("--trash-from", metavar="ADDRESS", help="move that sender's Inbox mails with the ids on stdin to the trash")
     ap.add_argument("--also-from", metavar="ADDRESS", default="", help="--senders: that sender's mails in other folders too")
     ap.add_argument("--starred", action="store_true", help="--trash-from: starred mails too")
+    ap.add_argument("--also-in", action="append", default=[], metavar="FOLDER",
+                    help="--trash-from: that folder's mails too, not only the Inbox's (repeatable)")
     one.add_argument("--search", metavar="WORDS", help="every folder: mails with all the words (sender, subject, text)")
     ap.add_argument("--limit", type=int, default=50, help="most results for --search (default 50)")
     ap.add_argument("--local", default="", help="the local copy's command (see above): --search and --raw use it")
@@ -775,7 +801,7 @@ def main():
             return 0
         imap = connect()
         if a.trash_from:
-            print(json.dumps(trash_from(imap, a.trash_from.lower(), {checked_id(i) for i in sys.stdin.read().split()}, a.starred)))
+            print(json.dumps(trash_from(imap, a.trash_from.lower(), {checked_id(i) for i in sys.stdin.read().split()}, a.starred, a.also_in)))
             try:
                 imap.logout()
             except (imaplib.IMAP4.error, OSError):  # the result counts

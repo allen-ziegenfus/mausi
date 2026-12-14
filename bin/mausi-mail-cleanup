@@ -7,7 +7,7 @@ trash in one go. Python 3.9+, standard library only.
 MAIL-COMMAND is mausi's [commands] mail; it must take --senders and
 --trash-from, as mausi-mail does. The dashboard opens this with x;
 on a mail with --sender, to start with that sender's mails, those in other
-folders included (to read: d only takes the ones in the Inbox).
+folders included (d takes those too).
 
 Senders you've written to are hidden (w shows them). Starred mails and those
 whose subject looks like a receipt, statement or contract are kept back,
@@ -92,7 +92,7 @@ class Cleanup:
             title = f"{s['name']} <{s['addr']}>: {len(rows)} mails, {size(sum(m['size'] for m in rows))}"
             if s.get("elsewhere"):
                 title += f" ({len(s['messages'])} in the Inbox)"
-            keys = "j/k move · Enter open · d delete this sender's Inbox mails · / find a sender · q all senders"
+            keys = "j/k move · Enter open · d delete this sender's mails · / find a sender · q all senders"
         else:
             title = f"Inbox by sender: {len(rows)} senders, {sum(len(s['messages']) for s in rows)} mails" + (
                 f" · /{self.filter}" if self.filter else "") + (f" · {self.trashed} moved to the trash" if self.trashed else "")
@@ -115,13 +115,14 @@ class Cleanup:
         self.status = ""
 
     def delete(self, s):
-        if not s["messages"]:
-            self.status = "none of these are in the Inbox, and d only deletes there (Enter opens one; d there deletes it)"
+        mails = s["messages"] + s.get("elsewhere", [])
+        if not mails:
+            self.status = "nothing to delete there"
             return
         older, everything = None, False
         while older is None:
-            every, old = choose(s["messages"], False, everything), choose(s["messages"], True, everything)
-            back = len(s["messages"]) - len(choose(s["messages"]))
+            every, old = choose(mails, False, everything), choose(mails, True, everything)
+            back = len(mails) - len(choose(mails))
             extra = f" · i {'leave out' if everything else 'include'} the {back} kept back" if back else ""
             if len(old) in (0, len(every)):  # the same mails, or none: one choice
                 what = f"a all {len(every)} ({'all' if old else 'none'} older than {KEEP_DAYS} days)"
@@ -137,17 +138,26 @@ class Cleanup:
                 older = k == "o"
             elif k in ("\033", "q", "n"):
                 return
-        chosen = choose(s["messages"], older, everything)
+        chosen = choose(mails, older, everything)
         if not chosen:
             self.status = "nothing to delete there"
             return
-        self.draw(f"Move {len(chosen)} mails from {s['addr']} to the trash? y/n")
+        boxes = sorted({m["box"] for m in chosen if m.get("box")})
+        where = ""
+        if boxes:
+            count = {}
+            for m in chosen:
+                name = m.get("folder") or "Inbox"
+                count[name] = count.get(name, 0) + 1
+            where = " (" + ", ".join(f"{n} in {f}" for f, n in sorted(count.items(), key=lambda x: x[0] != "Inbox")) + ")"
+        self.draw(f"Move {len(chosen)} mails from {s['addr']}{where} to the trash? y/n")
         if self.scr.key() not in ("y", "Y"):
             self.status = "cancelled"
             return
         self.draw("moving them …")
         offer = self.offer(next((m for m in chosen if m["list"]), None))
-        r = subprocess.run(self.mail_cmd + [f"--trash-from={s['addr']}"] + (["--starred"] if everything else []),
+        r = subprocess.run(self.mail_cmd + [f"--trash-from={s['addr']}"] + (["--starred"] if everything else [])
+                           + [f"--also-in={b}" for b in boxes],
                            input="\n".join(m["id"] for m in chosen), capture_output=True, text=True)
         try:
             done = json.loads(r.stdout)
@@ -156,12 +166,14 @@ class Cleanup:
             return
         self.trashed += done["moved"]
         self.status = f"{done['moved']} moved to the trash" + "".join(
-            f" · {done[k]} {what}" for k, what in (("starred", "starred, kept"), ("missing", "not found in the Inbox")) if done[k])
+            f" · {done[k]} {what}" for k, what in (("starred", "starred, kept"), ("missing", "not found there")) if done[k])
         if done["error"]:
             self.status += f" · {done['error']}"
             return  # some are still there: the list stays as it was
         gone = {m["id"] for m in chosen}
         s["messages"] = [m for m in s["messages"] if m["id"] not in gone]
+        if s.get("elsewhere"):
+            s["elsewhere"] = [m for m in s["elsewhere"] if m["id"] not in gone]
         if not s["messages"] and not s.get("elsewhere"):
             self.inside = None
         if offer and done["moved"]:
