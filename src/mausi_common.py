@@ -396,7 +396,8 @@ def custom_sections(clashes=False):
     """[sections.<key>]: sections from any command that prints items (see
     README, "Your own sections"). {key: {"title", "command": argv, "every":
     seconds, "done": argv template or [], "triage": bool, "folder", "days",
-    "links": bool (a mail folder whose links triage looks through)}};
+    "links": bool (a mail folder whose links triage looks through), "sort":
+    "urgent" or "given" (the command's order, zoomed grouped in that order)}};
     one without a command, or (unless clashes) named like a built-in section,
     is left out. With folder (a mail folder) it's a Mail section of that
     folder: the command is [commands] mail with --folder and --days."""
@@ -434,6 +435,7 @@ def custom_sections(clashes=False):
                     "triage": bool(conf.get("triage")),
                     "folder": folder,
                     "links": bool(folder and conf.get("links")),
+                    "sort": "given" if conf.get("sort") == "given" else "urgent",
                     "days": days}
     return out
 

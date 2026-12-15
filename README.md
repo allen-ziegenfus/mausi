@@ -230,7 +230,9 @@ Each of these is off until you configure it:
   in (left out: d does nothing). The most urgent come first: `priority`, then
   `due`. `triage = true` hands the items to triage (or the command's own
   `digest`, if it prints one). `[layout]` places it; otherwise it goes at the
-  end of Work.
+  end of Work. With `sort = "given"` the rows stay in the command's order
+  (zoomed, grouped in that order). An item with `"more": true` shows only
+  zoomed, and one with `"bg": "#rrggbb"` has its title on that colour.
 
   ```toml
   [sections.charges]

@@ -124,7 +124,7 @@ def fetch_mail_sync(hard=False):
     return {"at": start, "seconds": round(time.time() - start, 1)}, None
 
 
-ITEM_FIELDS = ("id", "title", "detail", "group", "due", "priority", "note", "url")
+ITEM_FIELDS = ("id", "title", "detail", "group", "due", "priority", "note", "url", "bg", "more")
 
 
 def fetch_items(cmds, default_title):
