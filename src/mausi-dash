@@ -2736,8 +2736,11 @@ def word_lines(detail=False, width=None):
         w = word
     if not w:
         return [(f"{BOLD}Word of the day{RESET}", None)] + LOADING
+    error = f" {RED}{w['error']}{RESET}" if w.get("error") else ""
+    if not w.get("en"):
+        return [(f"{BOLD}Word of the day{RESET}{error}", None)]
     theme = f" {DIM}· {w.get('theme', '')}{RESET}" if w.get("theme") else ""
-    lines = [(f"{BOLD}Word of the day{RESET}{theme}" + ("" if detail else f" {DIM}(z for more){RESET}"), None)]
+    lines = [(f"{BOLD}Word of the day{RESET}{theme}" + ("" if detail else f" {DIM}(z for more){RESET}") + error, None)]
     if detail:
         wrap = max(30, min((width or 100) - 4, 100))
         for para in word_text(w).split("\n"):
@@ -4936,7 +4939,9 @@ def on_context(name, entry):
                 weather = data
         elif name == "word":
             if isinstance(data, dict) and isinstance(data.get("en"), dict):  # a failed run keeps the last word
-                word = data
+                word = dict(data, error=error)
+            elif error:
+                word = {"error": error}
         elif name == "calendar_later":
             meetings_later = {k: v for k, v in (data or {}).items() if isinstance(v, dict)}
         elif name == "calendar":
