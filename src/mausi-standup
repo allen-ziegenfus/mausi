@@ -61,11 +61,14 @@ SCHEMA = {
                   "description": "What they will work on next, first person."},
         "blockers": {"type": "array", "maxItems": 3, "items": {"type": "string"},
                      "description": "What waits on someone else, naming who if the digest says. Empty if nothing."},
+        "summary": {"type": "string",
+                    "description": "The gist of the whole update in at most 2-3 short sentences, first person, "
+                                   "something they could say alone if time is short. Written last: sums up the bullets above, including any blocker. Empty when there is no real update."},
         "nudge": {"type": "string",
                   "description": "Empty when there is a real update. Otherwise one or two direct sentences telling them "
                                  "there is nothing to report and what to do about it before the meeting."},
     },
-    "required": ["yesterday", "today", "blockers", "nudge"],
+    "required": ["yesterday", "today", "blockers", "summary", "nudge"],
 }
 
 PROMPT = """You prepare a software engineer's update for their team's daily standup.
@@ -78,6 +81,11 @@ standup ("Finished the login fix for PROJ-123, it's in review."). Ticket
 keys are fine; no URLs, no commit hashes, no filler. Keep to work that belongs
 to this board's team. Work under "Other work" goes in only if it took most of
 their time, as one line at most. Use only facts from the digest.
+
+After the bullets, write "summary" (it is shown first): the whole update in at most 2-3 short sentences, the
+headline only (what moved, what's next). If "blockers" is not empty, the
+summary names the blocker; never say "no blockers" unless "blockers" is empty.
+The bullets below it keep the detail, but each bullet is one short sentence.
 
 If the digest shows no real progress since the last standup (no moves, no
 notes, no PR activity on this board's work), leave "yesterday" empty and write
@@ -347,6 +355,8 @@ def as_text(d):
     lines = []
     if d.get("nudge"):
         lines.append(f"⚠ {d['nudge']}")
+    if d.get("summary"):
+        lines += [d["summary"], ""]
     done = f"Since {d['since']}" if d.get("since") else "Yesterday"
     for title, key in ((done, "yesterday"), ("Today", "today"), ("Blockers", "blockers")):
         if d.get(key):
