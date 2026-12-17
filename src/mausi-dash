@@ -2294,12 +2294,19 @@ def needs_lines(detail=False, width=None):
         color, mark = TRIAGE_MARK.get(item.get("urgency"), (DIM, "○"))
         ref = item.get("ref") or ""
         key = TICKET_ANY_RE.search(ref) or TICKET_ANY_RE.search(item.get("title", ""))
+        # When it first came up, and when a later run last had news about it.
+        first = item.get("first", t.get("at", 0))
+        seen = item.get("seen", first)
+        listed = "Listed " + time.strftime("%a %Y-%m-%d %H:%M", time.localtime(first))
+        if seen - first >= 60:
+            listed += ", updated " + time.strftime("%a %Y-%m-%d %H:%M", time.localtime(seen))
         action = {"open": item.get("url") or (JIRA_BROWSE + key.group(0) if key else None),
                   "task_seed": {"title": item["title"], "source": f"triage ({item.get('source')})",
                                 "context": [f"Triage {time.strftime('%Y-%m-%d %H:%M', time.localtime(t.get('at', 0)))}: "
                                             f"{item.get('why', '')} [{item.get('source')}: {ref}]"]},
                   "detail": (f"{item.get('urgency')} · {item.get('source')} · {ref}",
-                             item["title"] + "\n\n" + item.get("why", "") + (f"\n\n{item['url']}" if item.get("url") else ""))}
+                             item["title"] + "\n\n" + item.get("why", "") + f"\n\n{listed}"
+                             + (f"\n\n{item['url']}" if item.get("url") else ""))}
         if key:
             action["ticket"] = key.group(0)
         action["triage_item"] = item
@@ -2309,9 +2316,7 @@ def needs_lines(detail=False, width=None):
             action["detail"] = (action["detail"][0], action["detail"][1] + "\n\n" + more["detail"][1])
             action["peek"] = more.get("peek")
             action["open"] = action["open"] or more.get("open")
-        # From an earlier run: when it first came up.
-        first = item.get("first", t.get("at", 0))
-        since = f"  {DIM}· since {time.strftime('%a %H:%M', time.localtime(first))}{RESET}" if first < t.get("at", 0) else ""
+        since = f"  {DIM}· {time.strftime('%a %b %-d %H:%M', time.localtime(first))}{RESET}"
         lines.append((f"  {color}{mark}{RESET} {item['title']}  {DIM}{item.get('why', '')}{RESET}{since}", action))
         if detail and ref:
             lines.append((f"      {DIM}{item.get('source')} · {ref}{RESET}", None))
