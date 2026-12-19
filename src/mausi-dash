@@ -3582,11 +3582,13 @@ def _section_lines(name, rows, detail=False, width=None, history=False):
 
 
 DEFAULT_LAYOUT = {"Now": ("you", "today", "word", "standup", "needs", "links", "reminders", "sessions", "projects", "pinned", "tasks"),
-                  "Work": ("slack", "notifications", "mail", "notes", "prs", "boards", "jira", "jira_created", "recent")}
-# The System view (v from the task view): its two columns, fixed, not part of [layout]
-SYSTEM_SECTIONS = {"System": ("system", "top_cpu", "apps", "top_mem"),
-                   "Containers": ("docker", "kube")}
-assert set(sum((*DEFAULT_LAYOUT.values(), *SYSTEM_SECTIONS.values()), ())) == cfg.BUILTIN_SECTIONS
+                  "Work": ("slack", "notifications", "mail", "notes", "prs", "boards", "jira", "jira_created", "recent"),
+                  # the System view's two columns (F3)
+                  "System": ("system", "top_cpu", "apps", "top_mem"),
+                  "Containers": ("docker", "kube")}
+LAYOUT_PAGES = (VIEWS, SYSTEM_VIEWS)  # the views shown side by side, for the ! editor
+assert set(sum(DEFAULT_LAYOUT.values(), ())) == cfg.BUILTIN_SECTIONS
+assert set(DEFAULT_LAYOUT) == set(sum(LAYOUT_PAGES, ()))
 _CLASHES = [k for k in CUSTOM if k in cfg.BUILTIN_SECTIONS]
 for _k in _CLASHES:  # a built-in section's name: the built-in one wins
     del CUSTOM[_k]
@@ -3616,7 +3618,8 @@ _LIMIT_DEFAULTS = {name: globals()[g] for name, g in _LIMIT_GLOBALS.items()}
 
 
 def read_layout(conf, where="[layout]"):
-    """[layout] (or the editor's file): per view ("Now", "Work"), the sections
+    """[layout] (or the editor's file): per view ("Now", "Work", "System",
+    "Containers"), the sections
     in order, each {name = "...", max = N, hidden = true} (max and hidden
     optional; a bare "name" works too). A view that isn't set keeps its
     default; a section left out of a set view is hidden at the end of its
@@ -3624,7 +3627,7 @@ def read_layout(conf, where="[layout]"):
     section once, problems)."""
     if not isinstance(conf, dict):
         full, problems = read_layout({})
-        return full, problems + [f"{where} should be a table: Now = [...] and Work = [...]"]
+        return full, problems + [f"{where} should be a table: Now = [...], Work = [...], System = [...], Containers = [...]"]
     known = {n for names in DEFAULT_LAYOUT.values() for n in names}
     problems = [f"{where} {view}: no such view (views: {', '.join(DEFAULT_LAYOUT)})"
                 for view in conf if view not in DEFAULT_LAYOUT]
@@ -3672,7 +3675,6 @@ def apply_layout(full):
     global VIEW_SECTIONS, SECTION_LIMITS
     VIEW_SECTIONS = {view: tuple(e["name"] for e in entries if not e["hidden"] and _SOURCE.get(e["name"], True))
                      for view, entries in full.items()}
-    VIEW_SECTIONS.update({view: tuple(n for n in names if _SOURCE.get(n, True)) for view, names in SYSTEM_SECTIONS.items()})
     SECTION_LIMITS = {e["name"]: e["max"] for entries in full.values() for e in entries if e["max"]}
     for name, g in _LIMIT_GLOBALS.items():
         globals()[g] = SECTION_LIMITS.get(name, _LIMIT_DEFAULTS[name])
@@ -4420,7 +4422,11 @@ class Ui:
         elif self.tasks:
             self.draw_tasks_lines(rows, width if not two else (width - 3) // 2)
         elif self.system:
+            for v in (5, 6):
+                self.note_mail(v)
             self.lines[5:7] = [view_lines(name, rows) for name in SYSTEM_VIEWS]
+            for v in (5, 6):
+                self.follow_mail(v)
         else:
             for v in (0, 1):
                 self.note_mail(v)
@@ -4563,12 +4569,15 @@ class Ui:
 
 
 # --- the layout editor (!) ---------------------------------------------------
-EDITOR_KEYS = "j/k move · Tab other column · space show/hide · J/K reorder · m to the other view · +/- rows · w save · r reset · Esc cancel"
+EDITOR_KEYS = "j/k move · Tab other column · v other page · space show/hide · J/K reorder · m to the next view · +/- rows · w save · r reset · Esc cancel"
 
 
 def editor_open(ui):
     copy = json.loads(json.dumps(LAYOUT))
-    ui.editor = {"full": copy, "orig": json.loads(json.dumps(LAYOUT)), "col": 0, "row": [0, 0]}
+    page = 1 if ui.system else 0  # the page on screen: Now/Work or System/Containers
+    ui.editor = {"full": copy, "orig": json.loads(json.dumps(LAYOUT)), "page": page, "col": 0,
+                 "row": {view: 0 for view in DEFAULT_LAYOUT}}
+    ui.show_view(("main", "system")[page])  # the page being edited is the one on screen
 
 
 def editor_key(ui, key):
@@ -4576,29 +4585,36 @@ def editor_key(ui, key):
     w keeps it (in LAYOUT_FILE), Esc puts it back."""
     global LAYOUT
     ed = ui.editor
-    views = list(DEFAULT_LAYOUT)
-    view = views[ed["col"]]
+    views = sum(LAYOUT_PAGES, ())
+    view = LAYOUT_PAGES[ed["page"]][ed["col"]]
     entries = ed["full"][view]
-    row = ed["row"][ed["col"]] = max(0, min(ed["row"][ed["col"]], len(entries) - 1))
+    row = ed["row"][view] = max(0, min(ed["row"][view], len(entries) - 1))
     cur = entries[row] if entries else None
     if key in ("j", "down"):
-        ed["row"][ed["col"]] = min(row + 1, len(entries) - 1)
+        ed["row"][view] = min(row + 1, len(entries) - 1)
     elif key in ("k", "up"):
-        ed["row"][ed["col"]] = max(row - 1, 0)
+        ed["row"][view] = max(row - 1, 0)
     elif key in ("\t", "backtab", "h", "l", "left", "right"):
         ed["col"] = 1 - ed["col"]
+    elif key == "v":
+        ed["page"] = 1 - ed["page"]
+        ui.show_view(("main", "system")[ed["page"]])
     elif key == " " and cur:
         cur["hidden"] = not cur["hidden"]
     elif key in ("J", "K") and cur:
         to = row + (1 if key == "J" else -1)
         if 0 <= to < len(entries):
             entries[row], entries[to] = entries[to], entries[row]
-            ed["row"][ed["col"]] = to
-    elif key == "m" and cur:
-        other = views[1 - ed["col"]]
+            ed["row"][view] = to
+    elif key == "m" and cur:  # Now → Work → System → Containers → Now; the editor follows it
+        other = views[(views.index(view) + 1) % len(views)]
         entries.pop(row)
-        ed["full"][other].insert(min(ed["row"][1 - ed["col"]], len(ed["full"][other])), cur)
-        ed["col"] = 1 - ed["col"]
+        at = min(ed["row"][other], len(ed["full"][other]))
+        ed["full"][other].insert(at, cur)
+        ed["row"][other] = at
+        ed["page"] = next(p for p, page in enumerate(LAYOUT_PAGES) if other in page)
+        ed["col"] = LAYOUT_PAGES[ed["page"]].index(other)
+        ui.show_view(("main", "system")[ed["page"]])
     elif key in ("+", "=") and cur:
         cur["max"] = (cur["max"] or _LIMIT_DEFAULTS.get(cur["name"], 5) - 1) + 1
     elif key == "-" and cur:
@@ -4642,7 +4658,9 @@ def editor_box(ed, width, height):
     inner = box_width - 4
     col_width = (inner - 3) // 2
     columns = []
-    for c, (view, entries) in enumerate(ed["full"].items()):
+    page = LAYOUT_PAGES[ed["page"]]
+    for c, view in enumerate(page):
+        entries = ed["full"][view]
         out = [f"{BOLD}{view}{RESET}"]
         for r, e in enumerate(entries):
             name = e["name"]
@@ -4651,20 +4669,20 @@ def editor_box(ed, width, height):
             cap = f"{DIM}max {e['max']}{RESET}" if e["max"] else ""
             note = f"{DIM}not set up{RESET}" if not _SOURCE.get(name, True) else ""
             text = f"{mark} {DIM if e['hidden'] or note else ''}{fit(title, col_width - 14)}{RESET} {cap or note}"
-            if c == ed["col"] and r == ed["row"][c]:
+            if c == ed["col"] and r == ed["row"][view]:
                 text = f"\033[7m{fit(ANSI.sub('', text), col_width)}\033[0m"
             out.append(text)
         columns.append(out)
     rows = max(len(x) for x in columns)
     room = max(3, height - 8)
-    sel = ed["row"][ed["col"]] + 1
+    sel = ed["row"][page[ed["col"]]] + 1
     top_row = max(0, min(sel - room // 2, rows - room))
     body = []
     for i in range(top_row, min(rows, top_row + room)):
         l, r = (col[i] if i < len(col) else "" for col in columns)
         body.append(f"{fit(l, col_width)} {DIM}│{RESET} {fit(r, col_width)}")
     keys = textwrap.wrap(EDITOR_KEYS, inner)
-    title = "Layout"
+    title = "Layout: " + ("main" if ed["page"] == 0 else "system") + " page"
     top = f"{CYAN}╭─ {BOLD}{title}{RESET}{CYAN} " + "─" * max(0, box_width - 5 - len(title)) + f"╮{RESET}"
     lines = [top] + [f"{CYAN}│{RESET} {fit(x, inner)} {CYAN}│{RESET}" for x in body + [""] + [f"{DIM}{k}{RESET}" for k in keys]]
     lines.append(f"{CYAN}╰" + "─" * (box_width - 2) + f"╯{RESET}")

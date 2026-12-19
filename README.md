@@ -11,7 +11,8 @@ A [kitty](https://sw.kovidgoyal.net/kitty/) add-on for working with many
   and puts them back into kitty tabs after a restart or reboot.
 - **A dashboard in tab 1.** Sessions, with ⏳ on the ones waiting for you;
   pinned and open tasks; a break timer and your active time; notes and
-  snippets; a System view with the machine, Docker and Kubernetes. Optionally also PRs, Jira, calendar, mail and reminders.
+  snippets; a System view with the machine, Docker and Kubernetes. Every
+  view's sections, order and row limits are yours to set (`[layout]`, or `!`). Optionally also PRs, Jira, calendar, mail and reminders.
   Press `v` for the task view: each task with its sessions, tickets and PRs.
 - **Notifications that take you there.** When Claude needs you, a desktop
   notification names the tab, and clicking it focuses that tab.

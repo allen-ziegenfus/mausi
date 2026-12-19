@@ -63,6 +63,9 @@ Three views, cycled with `v` or chosen with F1/F2/F3, each with its own cursor:
   the linking rules and the workflow stages.
 - **System view** (F3): load, memory, disks and the busiest processes on the
   left; Docker containers and every local Kubernetes cluster on the right.
+  Its columns are the `System` and `Containers` views of the same layout, so
+  `[layout]` and `!` (on that page) set them too, and any section can go on
+  either page.
 
 Rendering is plain ANSI on a raw tty (no curses): each section returns
 `(text, action)` lines, and the keys act on the selected line's action. That
