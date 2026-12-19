@@ -1,0 +1,70 @@
+#!/usr/bin/env python3
+"""mausi [commands] calendar: one day's events from every Calendar.app account,
+via `events` (EventKit), in the shape mausi expects:
+{"events": [{"title", "start": "YYYY-MM-DDTHH:MM", "end", "allday", "location", "meet", "meeting", "attendees"}], "synced": "..."}
+
+Usage: mausi-calendar [YYYY-MM-DD]   (default: today)
+"""
+import datetime
+import json
+import os
+import re
+import subprocess
+import sys
+
+EVENTS = os.path.expanduser("~/.local/bin/events")
+MEET_RE = re.compile(r"https://(?:meet\.google\.com/[a-z0-9-]+|[\w.-]*zoom\.us/j/[^\s>\"']+|teams\.microsoft\.com/l/meetup-join/[^\s>\"']+)")
+
+
+def local(ts):
+    """ISO time (UTC 'Z' or with offset) -> local 'YYYY-MM-DDTHH:MM'."""
+    t = datetime.datetime.fromisoformat(ts.replace("Z", "+00:00"))
+    if t.tzinfo:
+        t = t.astimezone()
+    return t.strftime("%Y-%m-%dT%H:%M")
+
+
+def attendees(e):
+    """Everyone invited but me, by name; first.last@ addresses read as "First Last"."""
+    out = []
+    for a in e.get("attendees") or []:
+        a = re.sub(r"^mailto:", "", a)
+        if a.lower() == (e.get("account") or "").lower():
+            continue
+        m = re.fullmatch(r"([a-z]+)\.([a-z]+)@.+", a)
+        out.append(f"{m.group(1)} {m.group(2)}".title() if m else a)
+    return sorted(out, key=str.lower)
+
+
+def main():
+    day = sys.argv[1] if len(sys.argv) > 1 else "today"
+    now = datetime.datetime.now().astimezone().isoformat(timespec="seconds")
+    try:
+        out = subprocess.run([EVENTS, "show", day, "--json", "--notes"], capture_output=True, text=True, timeout=30)
+        raw = json.loads(out.stdout or "[]")
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        print(json.dumps({"events": [], "synced": None, "running": False}))
+        return
+    events, seen = [], set()
+    for e in raw:
+        try:
+            start, end = local(e["start"]), local(e.get("end") or e["start"])
+        except (KeyError, ValueError):
+            continue
+        title = (e.get("title") or "").strip()
+        key = (title, start, end)
+        if key in seen:  # the same event in two calendars
+            continue
+        seen.add(key)
+        text = " ".join(str(e.get(k) or "") for k in ("location", "url", "notes"))
+        m = MEET_RE.search(text)
+        events.append({"title": title, "start": start, "end": end, "allday": bool(e.get("all_day")),
+                       "location": (e.get("location") or "").strip(), "meet": m.group(0) if m else "",
+                       "meeting": bool(m),  # only events with a video link are meetings
+                       "calendar": e.get("calendar", ""), "attendees": attendees(e)})
+    events.sort(key=lambda e: (not e["allday"], e["start"]))
+    print(json.dumps({"events": events, "synced": now}, ensure_ascii=False))
+
+
+if __name__ == "__main__":
+    main()

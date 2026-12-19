@@ -16,6 +16,21 @@ hide_tasks = []                  # tasks whose title contains one of these stay 
 late_hour = 20                   # active time after this hour gets a "wrap up?"
 github_user = ""                 # your GitHub login, for the PR lists
 
+[layout]
+# Which sections each view shows, in order, each with an optional row limit
+# (zoom with z still shows all). A view left out keeps its default; a section
+# left out of a view you set isn't shown, and one you move to the other view
+# leaves that view's default. Sections whose source isn't set up stay hidden.
+# Sections: you today word standup needs links reminders sessions projects pinned
+# tasks slack notifications mail notes prs boards jira jira_created recent
+# (Docker, Kubernetes and the machine are the System view's, not placed here.)
+# {name = "...", hidden = true} keeps a section's place but doesn't show it.
+# ! in the dashboard edits the layout on screen; what it saves (in
+# ~/.local/state/mausi/layout.json) is used instead of this until you reset it there.
+# Now = [{name = "you"}, {name = "today"}, {name = "reminders", max = 8}, {name = "tasks"}]
+# Work = [{name = "mail", max = 6}, {name = "boards"}, {name = "prs"}]
+# Your [sections.<name>] (README, "Optional extensions") go in by their name too.
+
 [breaks]
 gap_minutes = 5                  # a pause this long between your prompts counts as a break
 warn_minutes = 50                # the break timer turns yellow
@@ -71,6 +86,10 @@ forward_name = ""                # who that is ("waiting on <name>", the stage l
 
 [commands]
 calendar = ""                    # prints today's meetings as JSON; an optional YYYY-MM-DD argument for another day
+weather = ""                     # big weather changes at the top of Today and for triage; z on Today shows the forecast, e.g.
+                                 # "~/mausi/bin/mausi-weather --lat 52.52 --lon 13.40 --units metric"
+word = ""                        # the Word of the day section (z for more); e.g. "~/mausi/bin/mausi-word --langs de,es"
+                                 # (claude -p once a day, then Wiktionary)
 mail = ""                        # prints unread mail as JSON
 mail_open = ""                   # opens one mail; {id} becomes its Message-ID
 reminders = ""                   # prints open reminders/to-dos as JSON ({"items": [...]}; see the README)

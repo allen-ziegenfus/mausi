@@ -104,7 +104,8 @@ DEFAULTS = {
     },
     "triage": {
         "enabled": False,                   # every 30 min (when something new came in) and on i: Claude reads
-                                            # the context and lists what needs you; sends mail and Slack to Claude
+                                            # the context and lists what needs you, and links worth opening
+                                            # in new mail; sends mail and Slack to Claude
         "model": "sonnet",                  # the claude -p model for it
     },
     "review": {
@@ -117,13 +118,18 @@ DEFAULTS = {
         "sync": "",                         # run every 5 min by the collector (and after a delete): keeps
                                             # the local copy of the mail mausi-mail --local reads
         "viewer": False,                    # Enter on a mail: a box over the dashboard; d deletes (the mail
-                                            # command must take --raw ID and --delete ID, as mausi-mail does)
+                                            # command must take --raw, --delete and --archive ID, as mausi-mail does)
         "render": "",                       # HTML to PNG, for the rendered view (h): <cmd> IN.html OUT.png
                                             # --width CSS_PX --max-pixels N [--network]; "" = text only
-        "save_dir": "~/Downloads",          # s in the mail box saves the mail here (rendered: PNG)
+        "auth_server": "",                  # the name your mail server puts first in Authentication-Results;
+                                            # "" = no sender counts as verified, so no link is trusted
+        "link_sites": [],                   # l in the mail box: sites trusted besides the sender's own
+        "save_dir": "~/Downloads",          # s in the mail box saves the mail here (PDF, attachments)
     },
     "commands": {
         "calendar": "",                     # prints today's meetings as JSON (optional arg: YYYY-MM-DD)
+        "weather": "",                      # prints {"alerts": [{"text"}]} for big changes (e.g. bin/mausi-weather)
+        "word": "",                         # prints a word of the day as JSON (e.g. bin/mausi-word)
         "mail": "",                         # prints unread mail as JSON
         "mail_open": "",                    # opens one mail; {id} is replaced with its Message-ID
         "reminders": "",                    # prints open reminders/to-dos as JSON ({"items": [...]}); --complete ID marks
@@ -377,6 +383,63 @@ def reminders_commands():
     (a list; their items are merged, R adds with the first)."""
     value = get("commands", "reminders") or []
     return [shlex.split(os.path.expanduser(c)) for c in ([value] if isinstance(value, str) else value) if c.strip()]
+
+
+# The dashboard's own sections; a [sections.<key>] with one of these names is ignored.
+BUILTIN_SECTIONS = frozenset({"you", "today", "standup", "needs", "links", "reminders", "sessions", "projects", "pinned", "tasks",
+                              "docker", "kube", "slack", "notifications", "mail", "notes", "prs", "boards", "jira",
+                              "jira_created", "recent", "word", "system", "top_cpu", "top_mem", "apps"})
+
+
+SECTION_PROBLEMS = []  # [sections] entries custom_sections() had to leave out
+
+
+def custom_sections(clashes=False):
+    """[sections.<key>]: sections from any command that prints items (see
+    README, "Your own sections"). {key: {"title", "command": argv, "every":
+    seconds, "done": argv template or [], "triage": bool, "folder", "days",
+    "links": bool (a mail folder whose links triage looks through), "sort":
+    "urgent" or "given" (the command's order, zoomed grouped in that order)}};
+    one without a command, or (unless clashes) named like a built-in section,
+    is left out. With folder (a mail folder) it's a Mail section of that
+    folder: the command is [commands] mail with --folder and --days."""
+    out = {}
+    for key, conf in (config().get("sections") or {}).items():
+        if not isinstance(conf, dict) or (key in BUILTIN_SECTIONS and not clashes):
+            continue
+        folder = str(conf.get("folder") or "").strip()
+        source = str((get("commands", "mail") if folder else conf.get("command")) or "")
+        if not source.strip():
+            if folder:
+                SECTION_PROBLEMS.append(f"[sections.{key}]: folder needs [commands] mail")
+            continue
+        done = str(conf.get("done") or "")
+        try:
+            command = shlex.split(os.path.expanduser(source))
+            done = shlex.split(os.path.expanduser(done)) if done.strip() else []
+        except ValueError as e:  # an unbalanced quote: leave the section out, say so
+            SECTION_PROBLEMS.append(f"[sections.{key}]: can't read the command: {e}")
+            continue
+        try:
+            every = max(10, int(conf.get("every") or 300))
+        except (TypeError, ValueError):
+            every = 300
+        try:
+            days = max(1, int(conf.get("days") or 14))
+        except (TypeError, ValueError):
+            days = 14
+        if folder:
+            command += [f"--folder={folder}", f"--days={days}"]
+        out[key] = {"title": str(conf.get("title") or key.replace("_", " ").capitalize()),
+                    "command": command,
+                    "every": every,
+                    "done": done,
+                    "triage": bool(conf.get("triage")),
+                    "folder": folder,
+                    "links": bool(folder and conf.get("links")),
+                    "sort": "given" if conf.get("sort") == "given" else "urgent",
+                    "days": days}
+    return out
 
 
 def board_commands():

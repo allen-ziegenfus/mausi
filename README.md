@@ -10,8 +10,8 @@ A [kitty](https://sw.kovidgoyal.net/kitty/) add-on for working with many
 - **Sessions in kitty tabs.** `mausi` records which Claude sessions are open
   and puts them back into kitty tabs after a restart or reboot.
 - **A dashboard in tab 1.** Sessions, with ⏳ on the ones waiting for you;
-  pinned and open tasks; a break timer and your active time; Docker and
-  Kubernetes; notes and snippets. Optionally also PRs, Jira, calendar, mail and reminders.
+  pinned and open tasks; a break timer and your active time; notes and
+  snippets; a System view with the machine, Docker and Kubernetes. Optionally also PRs, Jira, calendar, mail and reminders.
   Press `v` for the task view: each task with its sessions, tickets and PRs.
 - **Notifications that take you there.** When Claude needs you, a desktop
   notification names the tab, and clicking it focuses that tab.
@@ -109,6 +109,7 @@ In the dashboard, `?` lists the keys. The main ones:
 | Tab, ←/→ | switch columns |
 | j/k, ↑/↓, Enter | move, open (jump to a session's tab, open a link) |
 | z | zoom a section to full screen; `/` filters it |
+| ! | layout editor: show/hide, reorder and move sections between the views, row limits; changes show at once, w saves |
 | Space | show the full text |
 | v | task view |
 | c | new Claude session in a new tab, primed with the row (task, PR, ticket) |
@@ -175,6 +176,9 @@ Each of these is off until you configure it:
 - **`[commands] calendar`**: a command that prints today's meetings as JSON:
   `{"events": [{"title", "start": "YYYY-MM-DDTHH:MM", "end", "allday", "location", "meet"}], "synced": "…"}`.
   It gets an optional `YYYY-MM-DD` argument for another day. Adds the Today section and meeting reminders.
+  An event can also have `"attendees"`, a list of names: Enter on it then shows them, and Enter again joins.
+  On macOS, `bin/mausi-calendar` covers every Calendar.app account; it needs an `events` command
+  (EventKit events as JSON) at `~/.local/bin/events`, which isn't part of mausi.
 - **`[commands] mail`**: a command that prints the Inbox as JSON
   (`{"unread": [...], "messages": [...]}`; see `mail_lines` in `mausi-dash`).
   `mail_open` opens one. `bin/mausi-mail --host imap.example.com --user
@@ -184,13 +188,26 @@ Each of these is off until you configure it:
   `--token-cmd "<command>"` instead: it prints an OAuth2 access token, e.g. one
   from GNOME Online Accounts, and `--user-cmd` can print the user name.
   With `[mail] viewer = true`, Enter on a mail opens it in a box over the
-  dashboard, as text, and d moves it to the trash; the zoomed Mail section
+  dashboard, as text, `d` moves it to the trash and `A` to the
+  server's Archive folder (made if there's none); the zoomed Mail section
   shows the selected mail's text below the list. The mail command must take
-  `--raw ID` and `--delete ID`, as `mausi-mail` does. With `[mail] render`, a
+  `--raw ID`, `--delete ID` and `--archive ID`, as `mausi-mail` does. With `[mail] render`, a
   command that turns an HTML file into a PNG (the contract is in
   `bin/mausi-mail-view`), `h` shows the mail rendered with kitty's graphics,
-  `i` with its remote images, and `f` full screen. `s` saves the mail as shown
-  (rendered as a PNG, else as text) to `[mail] save_dir` (default `~/Downloads`).
+  `i` with its remote images, and `f` full screen. `s` saves the mail as a PDF,
+  with its attachments next to it, to `[mail] save_dir` (default `~/Downloads`);
+  a render command that prints no PDFs gives a PNG, and without one it's the text.
+  `l` lists the mail's trusted links and a number opens one: https links to the
+  sender's own site, in a mail whose sender the mail server verified (DMARC).
+  That needs `[mail] auth_server`, the name your server puts first in a mail's
+  top `Authentication-Results` header (`H` shows it), such as `mx.example.com`.
+  `[mail] link_sites = ["example.com"]` trusts more sites, such as a company's
+  second domain.
+  `x` (or `mausi mail cleanup`) lists the Inbox by sender, from the local copy
+  (`--maildir`), to move a sender's mails to the trash in one go; on a
+  mail it starts with that sender's mails, in every folder. People you've
+  written to are hidden, and starred mails and those whose subject looks like a
+  receipt, statement or contract are kept, unless you say otherwise.
   In the zoomed Mail section, Enter after `/` searches every folder on the
   server (the mail command's `--search WORDS`).
 - **`[mail] sync`**: a command the collector runs every 5 minutes (and after
@@ -208,6 +225,39 @@ Each of these is off until you configure it:
   the command also prints `"digest": ["line", ...]` (and a `"digest_title"`):
   those lines go to Claude as they are, so the command picks what it reads.
 - **`[commands] worktree`**: creates or opens a ticket's worktree (`w` key).
+- **`[sections.<name>]`**: your own section from any command that prints
+  items in the reminders format, plus an optional `"detail"` per item (shown
+  after the title) and `"error"` at the top. Enter opens an item's `url`, `i`
+  shows it, z zooms (grouped by `group`), and d runs `done` with `{id}` filled
+  in (left out: d does nothing). The most urgent come first: `priority`, then
+  `due`. `triage = true` hands the items to triage (or the command's own
+  `digest`, if it prints one). `[layout]` places it; otherwise it goes at the
+  end of Work. With `sort = "given"` the rows stay in the command's order
+  (zoomed, grouped in that order). An item with `"more": true` shows only
+  zoomed, and one with `"bg": "#rrggbb"` has its title on that colour.
+
+  ```toml
+  [sections.charges]
+  title = "Charges"
+  command = "~/bin/charges --items"
+  every = 3600                  # seconds between runs (default 300)
+  done = "~/bin/charges --ack {id}"
+  triage = true
+  ```
+
+  With `folder` in place of `command`, it's a second Mail section for that mail
+  folder, with the same keys, preview and mail box. It runs `[commands] mail`
+  with `--folder` and `--days`, as `mausi-mail` takes them. Its mails don't go
+  to triage, unless `links = true`: then triage looks through them (sender,
+  subject, the links' text and site) for the Links section. Links shows what is
+  worth opening in new mail (a statement, a bill, a document to sign), from the
+  unread Inbox and these folders, trusted links only: Enter opens, `d` is done.
+
+  ```toml
+  [sections.orders]
+  folder = "INBOX/Orders"
+  days = 7                      # default 14
+  ```
 - **`[notifications] capture = true`** (Linux): the dashboard runs
   `mausi-notif-capture`, which logs every desktop notification from D-Bus, for
   the Notifications and Slack sections.

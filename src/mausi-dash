@@ -39,7 +39,7 @@ acts on the selected row — opens the PR / Jira ticket / container port / pod
 ingress / meeting's Meet in the browser, jumps to a session's tab, or opens a
 task on the web board. z (or Enter on a section's heading) zooms that section to
 full screen with more detail — every pod and container, 24h of notifications
-with their text, all of tasks.md, tomorrow's meetings; z/Esc/q goes back.
+with their text, all of tasks.md, a calendar with the weather, as many days as fit; z/Esc/q goes back.
 In a zoomed section / filters it as you type (every word must match; Enter keeps
 the filter, Enter on an empty one or Esc afterwards clears it).
 The mouse wheel moves the cursor in the column under the pointer (or scrolls
@@ -65,13 +65,15 @@ created by the configured worktree command if needed) with Claude, in a new tab.
 
 Keys: Tab switch view · j/k ↑/↓ move · Enter open · 1-9 / 0 jump to that tab ·
 g tab picker · m join the current/next meeting · o open the web board ·
-r refresh now · q quit.
+! layout editor (show/hide and reorder sections) · r refresh now · q quit.
 Infra is refreshed in a background thread because kubectl against a dead
 cluster can take seconds; the session list redraws every couple of seconds.
 """
 import calendar
+import datetime
 import json
 import os
+import random
 import re
 import select
 import shlex
@@ -196,6 +198,10 @@ if not cfg.BOARD:  # the collector never fetches a board then: Tasks reads the o
     work_data = {"error": "no board configured"}
 meetings = {"events": [], "synced": None, "error": None}
 meetings_tomorrow = {"events": []}
+meetings_week = {}  # zoomed Today: date -> {"events", "error"}, the 5 days after tomorrow
+meetings_later = {}  # the same for the two weeks after those
+weather = {"alerts": []}  # [commands] weather: big changes today and tomorrow
+word = None  # [commands] word: today's word of the day (mausi-word's JSON)
 mail = None  # the mail command's output: Inbox mail (all of it in zoom, unread otherwise)
 projects_data = None  # the projects source: {"groups": [{"name", "projects": [...]}]}
 PROJECTS_MAX = 6  # rows per group in the dashboard; zoom shows them all
@@ -203,6 +209,8 @@ REMINDERS_MAX = 8  # due reminders in the dashboard; zoom shows them all
 reminders = None  # the reminders command's output: {"items": [...]} (due ones here, all in zoom)
 REMINDERS_CMDS = cfg.reminders_commands()  # each item says whose it is ("source"); R adds with the first
 REMINDERS_CMD = REMINDERS_CMDS[0] if REMINDERS_CMDS else []
+CUSTOM = cfg.custom_sections(clashes=True)  # [sections.<key>]: {key: {"title", "command", "every", "done", "triage", "folder", "days"}}
+custom_data = {}  # key -> that section's command output, as reminders, or as mail with a folder (None: not fetched yet)
 PIN_HEAD = "\033[1;30;43m"  # bold black on yellow, for the pinned Now tasks
 MAIL_MAX = 6  # rows in the dashboard; zoom shows them all
 activity_data = None  # {"stamps": [epoch, ...]} — today's messages I typed to Claude
@@ -1562,7 +1570,8 @@ def move_into_kitty(action, task_title=""):
     title = os.path.basename(cwd) or "claude"
     q = shlex.quote(sid)
     shell = os.environ.get("SHELL", "/bin/zsh")
-    cmd = (f"claude --resume {q}; rc=$?; if [ $rc -ne 0 ]; then "
+    # Remote Control on, named for the tab, so the phone can pick it up.
+    cmd = (f"claude --resume {q} --remote-control {shlex.quote(title)}; rc=$?; if [ $rc -ne 0 ]; then "
            f"printf '\\n[mausi] claude --resume %s exited %s — leaving a shell here\\n' {q} \"$rc\"; "
            f"exec {shlex.quote(shell)} -l; fi")
     task_var = ["--var", f"claude_task={task_title}"] if task_title else []
@@ -2059,8 +2068,33 @@ def next_meet():
     return None
 
 
+def meeting_action(e, when):
+    """A calendar row's action. With attendees, Enter first shows them in the
+    details box ("peek"); Enter there joins."""
+    people = e.get("attendees") or []
+    text = e["title"] + (f"\n\nAttendees ({len(people)}):\n" + "\n".join(f"  {p}" for p in people) if people else "")
+    action = {"detail": (when + (f" · {e['location']}" if e.get("location") else ""), text)}
+    if people:
+        action["peek"] = True
+    if e.get("meet"):
+        action["open"] = e["meet"]
+    return action
+
+
+def triage_meeting(item):
+    """Today's calendar event a Needs-you item is about, if its ref or title names one."""
+    if item.get("source") != "calendar":
+        return None
+    named = f"{item.get('ref') or ''}\n{item.get('title') or ''}"
+    with lock:
+        events = meetings["events"]
+    found = [e for e in events if not e["allday"] and e["title"] and e["title"] in named]
+    return max(found, key=lambda e: len(e["title"])) if found else None
+
+
 def meeting_extra(e):
-    bits = [e["calendar"]] + ([e["location"]] if e.get("location") else []) + ([e["meet"]] if e.get("meet") else [])
+    bits = [e["calendar"]] + ([e["location"]] if e.get("location") else []) \
+        + ([e["meet"]] if e.get("meet") and e["meet"] not in (e.get("location") or "") else [])
     return sub(" · ".join(bits))
 
 
@@ -2102,24 +2136,38 @@ def start_mail_search(query):
     threading.Thread(target=run, daemon=True).start()
 
 
-def mail_lines(detail=False, width=None):
+def is_mail(name):
+    """The Mail section, or a [sections] one with a mail folder."""
+    return name == "mail" or bool(CUSTOM.get(name, {}).get("folder"))
+
+
+def folder_mails():
+    """The listed mails of every [sections] mail folder (call it with the lock held)."""
+    return [m for key, data in custom_data.items() if is_mail(key) for m in (data or {}).get("messages") or []]
+
+
+def mail_lines(detail=False, width=None, key=None):
+    """The Inbox, or with key that [sections.<key>] mail folder."""
+    conf = CUSTOM[key] if key else None
     with lock:
-        data = mail
+        data = custom_data.get(key) if key else mail
     if detail and mail_search:
         return mail_search_lines()
-    head = f"{BOLD}Mail{RESET}"
+    head = f"{BOLD}{conf['title'] if conf else 'Mail'}{RESET}"
+    cap = SECTION_LIMITS.get(key, _LIMIT_DEFAULTS["mail"]) if key else MAIL_MAX
     if data is None:
         return [(head, None)] + LOADING
     if data["error"]:
         return [(f"{head} {RED}{data['error']}{RESET}", None)]
-    unread = data["unread"]
+    unread = data.get("unread") or []
+    where = f", {conf['days']} days" if conf else " in Inbox, 14 days"
     everything = data.get("messages", unread)
-    lines = [(f"{head} {DIM}({len(unread)} unread of {len(everything)} in Inbox, 14 days"
+    lines = [(f"{head} {DIM}({len(unread)} unread of {len(everything)}{where}"
               + (" · z for all mail" if not detail else "") + f"){RESET}", None)]
     today = time.strftime("%Y-%m-%d")
     # The newest first, read or not (unread marked ●, read dimmed): the top
-    # MAIL_MAX here, all of it zoomed, so both start the same.
-    for m in everything if detail else everything[:MAIL_MAX]:
+    # cap here, all of it zoomed, so both start the same.
+    for m in everything if detail else everything[:cap]:
         when = m["date"][11:16] if m["date"].startswith(today) else m["date"][5:10]
         star = f"{YELLOW}★{RESET}" if m["starred"] else " "
         # Mailing lists and mail not addressed to me are dimmed.
@@ -2127,13 +2175,13 @@ def mail_lines(detail=False, width=None):
         star = (f"{CYAN}●{RESET}" if not m.get("read") else " ") + star
         if m.get("message_id") in _deleting:  # its delete is running (in the background)
             color, star = DIM, "⏳"
-        action = {"open": m["url"], "message_id": m.get("message_id"), "subject": m["subject"],
+        action = {"open": m["url"], "message_id": m.get("message_id"), "subject": m["subject"], "from_addr": m.get("from_addr", ""),
                   "task_seed": mail_task_seed(m),
                   "detail": (f"{m['from']} · {m['date'].replace('T', ' ')}",
                                                m["subject"] + ("\n\n" + m["body"] if m.get("body") else ""))}
         lines.append((f"  {DIM}{when:>5}{RESET} {star} {color}{fit(m['from'], 22)} {color}{m['subject']}{RESET}", action))
     if not everything:
-        lines.append((f"  {DIM}inbox zero{RESET}", None))
+        lines.append((f"  {DIM}{'nothing here' if key else 'inbox zero'}{RESET}", None))
     return lines
 
 
@@ -2142,55 +2190,8 @@ def reminder_lines(detail=False, width=None):
     first, then by list). d marks one done, R adds one."""
     with lock:
         data = reminders
-    head = f"{BOLD}Reminders{RESET}"
-    if data is None:
-        return [(head, None)] + LOADING
-    every = data.get("items") or []
-    if data["error"] and not every:
-        return [(f"{head} {RED}{data['error']}{RESET}", None)]
-    today, now = time.strftime("%Y-%m-%d"), time.strftime("%Y-%m-%dT%H:%M")
-    due = [r for r in every if r.get("due") and r["due"][:10] <= today]
-    lines = [(f"{head} {DIM}({len(due)} due of {len(every)} open · "
-              + ("d marks done · R new" if detail else "z for all") + f"){RESET}"
-              + (f" {RED}{data['error'][:60]}{RESET}" if data["error"] else ""), None)]
-    shown = sorted(every, key=lambda r: (not r.get("due"), r.get("due") or "", r.get("group", ""))) if detail else due
-    more = 0
-    if not detail and len(shown) > REMINDERS_MAX:  # the oldest due first; z shows the rest
-        more, shown = len(shown) - REMINDERS_MAX, shown[:REMINDERS_MAX]
-    group = None
-    for r in shown:
-        if detail and not r.get("due") and r.get("group") != group:
-            group = r.get("group")
-            lines.append((f"  {CYAN}{group}{RESET}", None))
-        when, d = "", r.get("due") or ""
-        if d:
-            if d[:10] < today:
-                when = f"{RED}{d[5:10]:>5}{RESET}"
-            elif len(d) > 10 and d < now:  # timed, and the time has passed
-                when = f"{RED}{d[11:16]:>5}{RESET}"
-            elif d[:10] == today:
-                when = f"{YELLOW}{(d[11:16] or 'today'):>5}{RESET}"
-            else:
-                when = f"{DIM}{d[5:10]:>5}{RESET}"
-        else:
-            when = " " * 5
-        mark = {"high": f"{RED}!! {RESET}", "medium": f"{YELLOW}!  {RESET}"}.get(r.get("priority"), "   ")
-        where = f"  {DIM}{r['group']}{RESET}" if r.get("group") and (r.get("due") or not detail) else ""
-        note = r.get("note") or ""
-        action = {"reminder": r["id"], "reminder_title": r["title"],
-                  "detail": (" · ".join(x for x in (r.get("group"), d.replace("T", " ")) if x),
-                             r["title"] + (f"\n\n{note}" if note else "") + (f"\n\n{r['url']}" if r.get("url") else "")),
-                  "task_seed": {"title": r["title"], "source": "reminders",
-                                "context": [f"From reminders ({r.get('group')}{', due ' + d if d else ''}): {r['title']}"
-                                            + (f" — {note[:400]}" if note else "")]}}
-        if r.get("url"):
-            action["open"] = r["url"]
-        lines.append((f"  {when} {mark}{r['title']}{where}", action))
-    if more:
-        lines.append((f"  {DIM}+{more} more due · z for all{RESET}", {"zoom": True}))
-    if not shown:
-        lines.append((f"  {DIM}nothing due{RESET}", None))
-    return lines
+    return item_lines("reminders", "Reminders", data, detail, sort="due", due_only=True, cap=REMINDERS_MAX,
+                      keys="d marks done · R new")
 
 
 def add_reminder(text):
@@ -2353,6 +2354,119 @@ def complete_reminder(rid, title):
     return f"done: {title[:60]}"
 
 
+def custom_lines(key, detail=False, width=None):
+    """A [sections.<key>] section: every item, the most urgent first."""
+    conf = CUSTOM[key]
+    with lock:
+        data = custom_data.get(key)
+    return item_lines(key, conf["title"], data, detail, sort=conf["sort"], keys="d marks done" if conf["done"] else "")
+
+
+def item_lines(key, title, data, detail=False, sort="urgent", due_only=False, cap=None, keys=""):
+    """A section of items in the reminders format ({"items": [{id, title,
+    detail, group, due, priority, note, url}], "error"}): Reminders and every
+    [sections] section. sort "urgent": priority, then due date, zoomed grouped
+    by group; "due": by due date, the undated ones grouped; "given": as the
+    command printed them, zoomed grouped in that order. due_only: just the
+    overdue and due-today ones until zoomed. cap: at most that many rows until
+    zoomed. An item with "more" shows only zoomed; one with "bg" ("#rrggbb")
+    has its title on that colour. Enter opens an item's url, i shows it, d
+    marks it done."""
+    head = f"{BOLD}{title}{RESET}"
+    if data is None:
+        return [(head, None)] + LOADING
+    every = data.get("items") or []
+    if data.get("error") and not every:
+        return [(f"{head} {RED}{data['error'][:80]}{RESET}", None)]
+    today, now = time.strftime("%Y-%m-%d"), time.strftime("%Y-%m-%dT%H:%M")
+    rank = {"high": 0, "medium": 1}
+    if not detail:
+        every = [r for r in every if not r.get("more")]
+    if sort == "given":
+        firsts = {}
+        for r in every:
+            firsts.setdefault(r.get("group") or "", len(firsts))
+        order = lambda r: firsts[r.get("group") or ""] if detail else 0  # noqa: E731
+    elif sort == "due":
+        order = lambda r: (not r.get("due"), r.get("due") or "", r.get("group") or "")  # noqa: E731
+    else:
+        order = lambda r: ((r.get("group") or "") if detail else "", rank.get(r.get("priority"), 2),  # noqa: E731
+                           not r.get("due"), r.get("due") or "")
+    shown = sorted(every, key=order)
+    due = [r for r in every if r.get("due") and r["due"][:10] <= today]
+    if due_only and not detail:
+        shown = [r for r in shown if r in due]
+    count = f"{len(due)} due of {len(every)} open" if due_only else str(len(every))
+    hint = keys if detail else "z for all"
+    lines = [(f"{head} {DIM}({count}{' · ' + hint if hint else ''}){RESET}"
+              + (f" {RED}{data['error'][:60]}{RESET}" if data.get("error") else ""), None)]
+    more = 0
+    if cap and not detail and len(shown) > cap:
+        more, shown = len(shown) - cap, shown[:cap]
+    dated = any(r.get("due") for r in shown)
+    group = None
+    for r in shown:
+        d = r.get("due") or ""
+        grouped = detail and r.get("group") and (sort != "due" or not d)  # under a group heading
+        if grouped and r["group"] != group:
+            group = r["group"]
+            lines.append((f"  {CYAN}{group}{RESET}", None))
+        if not dated:
+            when = ""
+        elif not d:
+            when = " " * 6
+        elif d[:10] < today:
+            when = f"{RED}{d[5:10]:>5}{RESET} "
+        elif len(d) > 10 and d < now:  # timed, and the time has passed
+            when = f"{RED}{d[11:16]:>5}{RESET} "
+        elif d[:10] == today:
+            when = f"{YELLOW}{(d[11:16] or 'today'):>5}{RESET} "
+        else:
+            when = f"{DIM}{d[5:10]:>5}{RESET} "
+        mark = {"high": f"{RED}!! {RESET}", "medium": f"{YELLOW}!  {RESET}"}.get(r.get("priority"), "   ")
+        extra = f"  {DIM}{r['detail']}{RESET}" if r.get("detail") else ""
+        where = f"  {DIM}{r['group']}{RESET}" if r.get("group") and not grouped and sort != "given" else ""
+        shown_title = r["title"]
+        if re.fullmatch(r"#[0-9a-fA-F]{6}", r.get("bg") or ""):
+            shown_title = bg_code(int(r["bg"][i:i + 2], 16) for i in (1, 3, 5)) + f" {r['title']} {RESET}"
+        note = r.get("note") or ""
+        whence = ", ".join(x for x in (r.get("group"), d and f"due {d}") if x)
+        action = {"item": (key, r["id"]), "item_title": r["title"],
+                  "detail": (" · ".join(x for x in (r.get("group"), d.replace("T", " ")) if x),
+                             r["title"] + "".join(f"\n\n{x}" for x in (r.get("detail"), note, r.get("url")) if x)),
+                  "task_seed": {"title": r["title"], "source": key,
+                                "context": [f"From {title.lower() if key == 'reminders' else title}"
+                                            + (f" ({whence})" if whence else "") + f": {r['title']}"
+                                            + "".join(f" — {x[:400]}" for x in (r.get("detail"), note) if x)]}}
+        if r.get("url"):
+            action["open"] = r["url"]
+        lines.append((f"  {when}{mark}{shown_title}{extra}{where}", action))
+    if more:
+        lines.append((f"  {DIM}+{more} more{' due' if due_only else ''} · z for all{RESET}", {"zoom": True}))
+    if not shown:
+        lines.append((f"  {DIM}{'nothing due' if due_only else 'nothing here'}{RESET}", None))
+    return lines
+
+
+def complete_custom(key, rid, title):
+    """d on a [sections] item: its done command, with {id} filled in."""
+    cmd = [a.replace("{id}", rid) for a in CUSTOM[key]["done"]]
+    if "{id}" not in " ".join(CUSTOM[key]["done"]):
+        cmd.append(rid)
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return f"couldn't mark it done: {e}"[:100]
+    if r.returncode != 0:
+        return f"couldn't mark it done: {(r.stderr or r.stdout).strip()[:80]}"
+    with lock:
+        if custom_data.get(key):
+            custom_data[key]["items"] = [x for x in custom_data[key].get("items", []) if x.get("id") != rid]
+    if ctx:
+        ctx.refresh(f"section:{key}")
+    return f"done: {title[:60]}"
+
+
 def mail_search_lines():
     q = mail_search
     head = f"{BOLD}Mail{RESET} {CYAN}search “{q['query']}”{RESET}"
@@ -2360,11 +2474,11 @@ def mail_search_lines():
         return [(f"{head} {DIM}searching every folder…{RESET}", None)]
     if q["error"]:
         return [(f"{head} {RED}{q['error']}{RESET}", None)]
-    lines = [(f"{head} {DIM}({len(q['messages'])} found, newest first · / searches again · Esc back to the Inbox){RESET}", None)]
+    lines = [(f"{head} {DIM}({len(q['messages'])} found, newest first · / searches again · Esc back to the list){RESET}", None)]
     for m in q["messages"]:
         star = (f"{CYAN}●{RESET}" if not m.get("read") else " ") + (f"{YELLOW}★{RESET}" if m.get("starred") else " ")
         color = DIM if m["list"] or not m["to_me"] or m.get("read") else ""
-        action = {"open": m["url"], "message_id": m.get("message_id"), "subject": m["subject"],
+        action = {"open": m["url"], "message_id": m.get("message_id"), "subject": m["subject"], "from_addr": m.get("from_addr", ""),
                   "task_seed": mail_task_seed(m),
                   "detail": (f"{m['from']} · {m['date'].replace('T', ' ')} · {m.get('folder', '')}",
                              m["subject"] + ("\n\n" + m["body"] if m.get("body") else ""))}
@@ -2390,8 +2504,8 @@ def needs_lines(detail=False, width=None):
     error = f" {RED}{t['error'][:60]}{RESET}" if t.get("error") else ""
     lines = [(f"{head} {DIM}(Claude at {stamp} · d when handled · i asks again){RESET}{error}", None)]
     # The list keeps items until d marks them done. Marked done since an item
-    # was last listed: hidden. A later run was told about it, so an item it
-    # lists again has news.
+    # was last listed: hidden. Later runs drop it while the done mark lasts
+    # (mausi-triage merge), even if Claude lists it again.
     done = {d["key"]: d["at"] for d in context.triage_done()}
     items = [i for i in t.get("items") or [] if done.get(context.triage_key(i), 0) < i.get("seen", t.get("at", 0))]
     hidden = len(t.get("items") or []) - len(items)
@@ -2403,23 +2517,55 @@ def needs_lines(detail=False, width=None):
         color, mark = TRIAGE_MARK.get(item.get("urgency"), (DIM, "○"))
         ref = item.get("ref") or ""
         key = TICKET_ANY_RE.search(ref) or TICKET_ANY_RE.search(item.get("title", ""))
+        # When it first came up, and when a later run last had news about it.
+        first = item.get("first", t.get("at", 0))
+        seen = item.get("seen", first)
+        listed = "Listed " + time.strftime("%a %Y-%m-%d %H:%M", time.localtime(first))
+        if seen - first >= 60:
+            listed += ", updated " + time.strftime("%a %Y-%m-%d %H:%M", time.localtime(seen))
         action = {"open": item.get("url") or (JIRA_BROWSE + key.group(0) if key else None),
                   "task_seed": {"title": item["title"], "source": f"triage ({item.get('source')})",
                                 "context": [f"Triage {time.strftime('%Y-%m-%d %H:%M', time.localtime(t.get('at', 0)))}: "
                                             f"{item.get('why', '')} [{item.get('source')}: {ref}]"]},
                   "detail": (f"{item.get('urgency')} · {item.get('source')} · {ref}",
-                             item["title"] + "\n\n" + item.get("why", "") + (f"\n\n{item['url']}" if item.get("url") else ""))}
+                             item["title"] + "\n\n" + item.get("why", "") + f"\n\n{listed}"
+                             + (f"\n\n{item['url']}" if item.get("url") else ""))}
         if key:
             action["ticket"] = key.group(0)
         action["triage_item"] = item
-        # From an earlier run: when it first came up.
-        first = item.get("first", t.get("at", 0))
-        since = f"  {DIM}· since {time.strftime('%a %H:%M', time.localtime(first))}{RESET}" if first < t.get("at", 0) else ""
+        event = triage_meeting(item)
+        if event:  # a meeting: its attendees and Meet link too
+            more = meeting_action(event, "")
+            action["detail"] = (action["detail"][0], action["detail"][1] + "\n\n" + more["detail"][1])
+            action["peek"] = more.get("peek")
+            action["open"] = action["open"] or more.get("open")
+        since = f"  {DIM}· {time.strftime('%a %b %-d %H:%M', time.localtime(first))}{RESET}"
         lines.append((f"  {color}{mark}{RESET} {item['title']}  {DIM}{item.get('why', '')}{RESET}{since}", action))
         if detail and ref:
             lines.append((f"      {DIM}{item.get('source')} · {ref}{RESET}", None))
     if not items:
         lines.append((f"  {DIM}nothing needs you{' (d marked the rest done)' if hidden else ''}{RESET}", None))
+    return lines
+
+
+def links_lines(detail=False, width=None):
+    """Links: the ones worth opening that triage found in new mail (a
+    statement, a bill, a document). Nothing at all when there are none."""
+    entry = ctx.get("triage") if ctx else None
+    links = context.open_links((entry or {}).get("data"))
+    if not links and not detail:
+        return []
+    lines = [(f"{BOLD}Links{RESET} {DIM}(from mail · Enter opens · d when done){RESET}", None)]
+    for l in links:
+        # (no address in detail: c hands that text to Claude)
+        lines.append((f"  {CYAN}↗{RESET} {l['title']}  {DIM}{l['host']} · {l['date'][5:10]}{RESET}",
+                      {"open": l["url"], "mail_link": l,
+                       "task_seed": {"title": l["title"], "source": "mail",
+                                     "context": [f"From mail, {l['from']}, {l['date'].replace('T', ' ')}: {l['subject']}"]},
+                       "detail": (f"{l['from']} · {l['date'].replace('T', ' ')}",
+                                  f"{l['title']}\n\n{l['subject']}\n\n{l['label']} ({l['host']})")}))
+    if not links:
+        lines.append((f"  {DIM}none{RESET}", None))
     return lines
 
 
@@ -2484,14 +2630,438 @@ def standup_lines(detail=False, width=None):
     return lines
 
 
-def meeting_lines(detail=False):
+WEATHER_MARK = {"colder": (CYAN, "🥶"), "warmer": (YELLOW, "🔥"), "rain": (CYAN, "☔"),
+                "snow": (BOLD, "❄️"), "ice": (RED, "🧊")}
+
+
+def weather_icon(code, night=False):
+    """An emoji for a WMO weather code (as mausi-weather gives it); the moon for
+    a clear or mostly clear night."""
+    if code is None:
+        return "  "
+    if night and code in (0, 1):
+        return "🌙"
+    for codes, icon in (((0,), "☀️"), ((1,), "🌤️"), ((2,), "⛅"), ((3,), "☁️"), ((45, 48), "🌫️"),
+                        ((56, 57, 66, 67), "🧊"), ((51, 53, 55, 80, 81, 82), "🌦️"), ((61, 63, 65), "🌧️"),
+                        ((71, 73, 75, 77, 85, 86), "🌨️"), ((95, 96, 99), "⛈️")):
+        if code in codes:
+            return icon
+    return "  "
+
+
+def weather_summary(days, units):
+    """Today's sky, high/low for the Today header, e.g. " ⛅ 41/28°F partly cloudy"."""
+    today = time.strftime("%Y-%m-%d")
+    d = next((d for d in days if isinstance(d, dict) and d.get("date") == today), None)
+    if not d or d.get("high") is None or d.get("low") is None:
+        return ""
+    sky = f" {d['sky']}" if d.get("sky") else ""
+    return f" {weather_icon(d.get('code'))} {d['high']:.0f}/{d['low']:.0f}°{'C' if units == 'metric' else 'F'}{sky}"
+
+
+def _num(v):
+    return "–" if v is None else f"{v:.0f}"
+
+
+def day_weather(d, units):
+    """A zoomed day heading's weather: "🌧️ 49/42° rain 0.69 in · 💧98% · feels 46 · 💨13 mph"."""
+    if not d:
+        return ""
+    metric = units == "metric"
+    amt = "mm" if metric else "in"
+    snow, rain, pop = d.get("snow") or 0, d.get("rain") or 0, d.get("pop") or 0
+    fall = f" {snow:.1f} {amt} snow" if snow else f" {rain:.{0 if metric else 2}f} {amt}" if rain else ""
+    wet = f"{CYAN}💧{pop}%{RESET}{DIM}" if pop >= 50 else f"💧{pop}%"
+    return (f"  {weather_icon(d.get('code'))} {BOLD}{_num(d.get('high'))}/{_num(d.get('low'))}°{RESET} "
+            f"{d.get('sky', '')}{fall}  {DIM}{wet} · feels {_num(d.get('feels_high'))} · "
+            f"💨{_num(d.get('wind'))} {'km/h' if metric else 'mph'}{RESET}")
+
+
+def outlook_line(days, units):
+    """The compact Today's glance ahead: where the weather is going, then the
+    next 4 days' icon and high: "cooling to 45° by Mon · rain Sun │ Sat 🌫️ 54° …"."""
+    today = time.strftime("%Y-%m-%d")
+    days = [d for d in days if isinstance(d, dict) and d.get("high") is not None]
+    now = next((d for d in days if d.get("date") == today), None)
+    ahead = [d for d in days if (d.get("date") or "") > today][:4]
+    if not now or not ahead:
+        return []
+    name = lambda d: time.strftime("%a", time.strptime(d["date"], "%Y-%m-%d"))  # noqa: E731
+    glance = "  ".join(f"{DIM}{name(d)}{RESET} {weather_icon(d.get('code'))} {d['high']:.0f}°" for d in ahead)
+    far = max(ahead, key=lambda d: abs(d["high"] - now["high"]))
+    diff = far["high"] - now["high"]
+    if abs(diff) < (3 if units == "metric" else 5):
+        trend = f"steady around {now['high']:.0f}°"
+    else:
+        trend = f"{'warming' if diff > 0 else 'cooling'} to {far['high']:.0f}° by {name(far)}"
+    wet = lambda kind: [name(d) for d in ahead if (d.get(kind) or 0) > 0 and (d.get("pop") or 0) >= 50]  # noqa: E731
+    bits = [trend] + [f"{word} {', '.join(names)}" for word, names in (("snow", wet("snow")), ("rain", wet("rain"))) if names]
+    # the words first: a narrow column clips the end of the line
+    return [(f"  {' · '.join(bits)}  {DIM}│{RESET} {glance}", None)]
+
+
+def hour_strip(hours, units=None):
+    """The next 24 hours every 3, four to a line: "06:00 🌧️ 47° 💧89%", each
+    on its temperature's colour."""
+    cells_ = []
+    for h in [h for h in hours if isinstance(h, dict)][::3][:8]:
+        t, pop = h.get("time") or "", h.get("pop") or 0
+        hour = int(t[11:13] or 12)
+        rain = f"{CYAN}💧{pop:>2}%{RESET}" if pop >= 20 else "     "
+        text = (f" {t[11:16]} {weather_icon(h.get('code'), hour < 7 or hour >= 18)} "
+                f"{_num(h.get('temp')):>3}° {rain} ")
+        temp = h.get("temp")
+        cells_.append(shade(text, bg_code(temp_rgb(temp, units)), 21) if temp is not None else fit(text, 21))
+    return [("  " + " ".join(cells_[i:i + 4]), None) for i in range(0, len(cells_), 4)]
+
+
+def day_event_lines(day):
+    """A later day's events in the zoomed Today (no countdowns); a day the
+    calendar command failed on says so instead of looking free."""
+    events = day.get("events") or []
+    lines = [(f"  {RED}{day['error']}{RESET}", None)] if day.get("error") else []
+    for e in events:
+        span = "all day    " if e["allday"] else f"{e['start'][11:16]}–{e['end'][11:16]}"
+        action = meeting_action(e, span)
+        dim = e["allday"] or not is_meeting(e)
+        lines.append((f"  {DIM if dim else ''}{span}  {e['title']}"
+                      + ("  · personal" if not e["allday"] and not is_meeting(e) else "") + RESET, action))
+        lines += meeting_extra(e)
+    return lines or [(f"  {DIM}nothing planned{RESET}", None)]
+
+
+WEEK_GRID_MIN = 112  # narrower than this, the zoomed Today lists the days instead
+WEEK_GRID_DAYS = (5, 7)  # columns in the zoomed Today's calendar: at least, at most
+WEEK_GRID_COL = 28  # more columns than the least only when each stays this wide
+WEEK_GRID_ROOM = 8  # another row of days goes below when this many lines are free
+
+
+def days_grid(days, by_date, width, height, now, units=None):
+    """The zoomed Today's calendar: rows of days, as many as fill height lines.
+    The first row is always whole; the last is cut to what is left."""
+    n = max(WEEK_GRID_DAYS[0], min((width + 1) // (WEEK_GRID_COL + 3), WEEK_GRID_DAYS[1]))
+    out = week_grid(days[:n], by_date, width, now, units=units)
+    last, last_room, start = 0, None, 0  # the last row's first day, its room, where its lines start
+    for i in range(n, len(days) - n + 1, n):  # whole rows only
+        room = height - len(out) - 1
+        if room < WEEK_GRID_ROOM:
+            break
+        out += [row_border(days[i - n:i], days[i:i + n], by_date, width, units)]
+        last, last_room, start = i, room, len(out)
+        out += week_grid(days[i:i + n], by_date, width, now, room, units)
+    if len(out) < height:  # the last row runs on to the bottom
+        out = out[:start] + week_grid(days[last:last + n], by_date, width, now, last_room, units,
+                                      fill=height - start)
+    return out
+
+
+def row_border(above, below, by_date, width, units):
+    """The line between two rows of days: under each day a heavy rule in a
+    light tint of where the day above ends (its low) and the one below starts
+    (its high), on their blend; blank under a day without a forecast."""
+    n = len(below)
+    colw = (width - 2 - 3 * (n - 1)) // n
+    def mix(j):
+        w1, w2 = by_date.get(above[j][0]) or {}, by_date.get(below[j][0]) or {}
+        if w1.get("high") is None or w2.get("high") is None:
+            return None
+        a = temp_rgb(w1["low"] if w1.get("low") is not None else w1["high"], units)
+        b = temp_rgb(w2["high"], units)
+        return tuple(round((x + y) / 2) for x, y in zip(a, b))
+    def rule(rgb, text):
+        if not rgb:
+            return " " * len(text)
+        tint = tuple(round(c + (255 - c) * 0.45) for c in rgb)
+        return f"{bg_code(rgb)}\033[38;2;{tint[0]};{tint[1]};{tint[2]}m{text}{RESET}"
+    mixes = [mix(j) for j in range(n)]
+    line = rule(mixes[0], "━━") + rule(mixes[0], "━" * colw)
+    for j in range(1, n):
+        left, right = mixes[j - 1], mixes[j]
+        mid = tuple((x + y) // 2 for x, y in zip(left, right)) if left and right else None
+        line += rule(left, "━") + rule(mid, "╋") + rule(right, "━") + rule(right, "━" * colw)
+    return (line + rule(mixes[-1], "━" * max(0, width - 2 - n * colw - 3 * (n - 1))), None)
+
+
+TEMP_BG = ((0, (60, 30, 110)), (20, (35, 55, 140)), (35, (25, 95, 135)), (50, (30, 110, 80)),
+           (65, (120, 115, 30)), (80, (160, 85, 20)), (95, (150, 30, 30)))  # (°F, dark background) anchors
+
+
+def temp_rgb(t, units):
+    """A background colour for a temperature: purple in deep cold through blue,
+    teal, green and yellow to red in the heat; dark enough for light text."""
+    f = t * 9 / 5 + 32 if units == "metric" else t
+    lo = max((a for a in TEMP_BG if a[0] <= f), default=TEMP_BG[0], key=lambda a: a[0])
+    hi = min((a for a in TEMP_BG if a[0] >= f), default=TEMP_BG[-1], key=lambda a: a[0])
+    k = 0 if hi[0] == lo[0] else (f - lo[0]) / (hi[0] - lo[0])
+    return tuple(x + (y - x) * k for x, y in zip(lo[1], hi[1]))
+
+
+def day_bgs(w, units, rows):
+    """A day column's background, row by row: the high's colour at the top
+    fading to the low's at the bottom; None for a day without a forecast."""
+    if w.get("high") is None:
+        return [None] * rows
+    top = temp_rgb(w["high"], units)
+    bottom = temp_rgb(w["low"] if w.get("low") is not None else w["high"], units)
+    out = []
+    for r in range(rows):
+        k = r / max(rows - 1, 1)
+        out.append(tuple(round(x + (y - x) * k) for x, y in zip(top, bottom)))
+    return out
+
+
+def bg_code(rgb):
+    r, g, b = (round(c) for c in rgb)
+    return f"\033[48;2;{r};{g};{b}m"
+
+
+def grid_sep(left, right, line):
+    """The divider between two day columns on one row: each side's space in its
+    day's colour, the line on their blend in a darker tone; plain when a side
+    has no forecast. line: "│", or "┼" on the row under the weather."""
+    if not left or not right:
+        return f"{DIM}─┼─{RESET}" if line == "┼" else f" {DIM}│{RESET} "
+    mid = tuple((a + b) // 2 for a, b in zip(left, right))
+    dark = tuple(c // 2 for c in mid)
+    fg = f"\033[38;2;{dark[0]};{dark[1]};{dark[2]}m"
+    side = "─" if line == "┼" else " "
+    return (f"{bg_code(left)}{side}{bg_code(mid)}{fg}{line}{RESET}"
+            f"{bg_code(right)}{side}{RESET}")
+
+
+def shade(s, bg, width, speck=None):
+    """s on bg, filling width cells (bg comes back after every reset in s).
+    speck(x) gives the padding's cell at column x (a raindrop, a flake or " ")."""
+    s = clip(s, width)
+    used = visible_len(s)
+    pad = "".join(speck(x) if speck and x > used else " " for x in range(used, width))  # a space after the text
+    return bg + (s + pad).replace(RESET, RESET + bg) + RESET
+
+
+RAIN_SPECK, SNOW_SPECK = "\033[38;2;150;190;255m'", "\033[38;2;235;240;255m*"
+SPECK_MAX = 0.12  # the share of a column's empty cells with a drop or flake, at 100% chance
+
+
+def day_specks(w, date, rows):
+    """A day column's rain or snow, row by row: a speck(x) for shade(), or None
+    on a dry day. More specks the likelier it is; the same ones every redraw."""
+    pop = (w.get("pop") or 0) / 100
+    snow, rain = (w.get("snow") or 0) > 0, (w.get("rain") or 0) > 0
+    if pop < 0.2 or not (snow or rain):
+        return [None] * rows
+    out = []
+    for r in range(rows):
+        rng = random.Random(f"{date}/{r}")
+        marks = {}
+        def speck(x, marks=marks, rng=rng):
+            if x not in marks:
+                hit = rng.random() < pop * SPECK_MAX
+                kind = SNOW_SPECK if snow and (not rain or rng.random() < 0.5) else RAIN_SPECK
+                marks[x] = kind + RESET if hit else " "
+            return marks[x]
+        out.append(speck)
+    return out
+
+
+def week_grid(cols, by_date, width, now, room=None, units=None, fill=0):
+    """One row of the calendar: a column a day (date, weather, events).
+    cols: [(date, {"events", "error"})]. room: at most that many lines; a day
+    with more ends in "+N more". fill: at least that many lines, so the
+    colours reach the bottom of the window."""
+    n = len(cols)
+    colw = (width - 2 - 3 * (n - 1)) // n
+    today = time.strftime("%Y-%m-%d")
+    grid = []
+    for date, day in cols:
+        try:
+            t = time.strptime(date, "%Y-%m-%d")
+            name = time.strftime("%a %-d %b" if t.tm_mday == 1 else "%a %-d", t)
+        except ValueError:
+            name = date
+        w = by_date.get(date) or {}
+        pop = w.get("pop") or 0
+        cell = [f"{BOLD}{YELLOW}Today {name}{RESET}" if date == today else f"{BOLD}{name}{RESET}"]
+        if w.get("high") is not None:
+            cell.append(f"{weather_icon(w.get('code'))} {BOLD}{_num(w.get('high'))}{RESET}/{_num(w.get('low'))}°"
+                        + (f" 💧{BOLD}{pop}%{RESET}" if pop >= 20 else ""))
+            cell.append(w.get("sky", ""))
+        else:
+            cell += ["", ""]
+        cell.append("─" * colw)
+        if day.get("error"):
+            cell.append(f"{RED}{day['error']}{RESET}")
+        starts = []  # where each event's lines begin in cell
+        for e in day.get("events") or []:
+            starts.append(len(cell))
+            # a title wraps once under itself; the second line is clipped
+            title = " ".join(e["title"].split())
+            head = (textwrap.wrap(title, max(colw - (2 if e["allday"] else 6), 8), break_on_hyphens=False) or [""])[0]
+            rest = title[len(head):].strip()
+            if e["allday"]:
+                cell += [f"{DIM}▪ {head}{RESET}"] + ([f"{DIM}  {rest}{RESET}"] if rest else [])
+                continue
+            start, end = parse_time(e["start"]), parse_time(e["end"])
+            if end <= now:
+                time_, title = DIM, DIM
+            elif start <= now:
+                time_, title = GREEN, GREEN + BOLD
+            else:
+                time_, title = CYAN if is_meeting(e) else DIM, ""
+            cell.append(f"{time_}{e['start'][11:16]}{RESET} {title}{head}{RESET}")
+            if rest:
+                cell.append(f"      {title}{rest}{RESET}")
+        if len(cell) == 4 and not day.get("error"):
+            cell.append(f"{DIM}—{RESET}")
+        if room and len(cell) > room:
+            cut = max(i for i, at in enumerate(starts) if at < room)  # the first event left out
+            cell = cell[:starts[cut]] + [f"{DIM}+{len(starts) - cut} more{RESET}"]
+        grid.append(cell)
+    rows = max(max(len(c) for c in grid), fill)
+    bgs = [day_bgs(by_date.get(date) or {}, units, rows) for date, _ in cols]
+    specks = [day_specks(by_date.get(date) or {}, date, rows) for date, _ in cols]
+    out = []
+    for r in range(rows):
+        cells_ = [shade(c[r] if r < len(c) else "", bg_code(bg[r]), colw, sp[r]) if bg[r] else
+                  fit(c[r] if r < len(c) else "", colw) for c, bg, sp in zip(grid, bgs, specks)]
+        line = margin(bgs[0][r], 2) + cells_[0]
+        for i in range(1, n):
+            line += grid_sep(bgs[i - 1][r], bgs[i][r], "┼" if r == 3 else "│") + cells_[i]
+        out.append((line + margin(bgs[-1][r], width - 2 - n * colw - 3 * (n - 1)), None))
+    return out
+
+
+WINDOW_TINT = 0.3  # the dash window's background: the temperature's colour, this bright
+
+
+def window_tint():
+    """The dash window's background for the temperature now (the hourly
+    forecast, else today's high), as an OSC 11 colour; None without weather."""
     with lock:
-        data, later = meetings, meetings_tomorrow
+        hours, days, units = weather.get("hours") or [], weather.get("days") or [], weather.get("units")
+    hour = time.strftime("%Y-%m-%dT%H")
+    temp = next((h.get("temp") for h in hours if isinstance(h, dict) and (h.get("time") or "")[:13] >= hour), None)
+    if temp is None:
+        today = next((d for d in days if isinstance(d, dict) and d.get("date") == hour[:10]), {})
+        temp = today.get("high")
+    if temp is None:
+        return None
+    r, g, b = (round(c * WINDOW_TINT) for c in temp_rgb(temp, units))
+    return f"\033]11;#{r:02x}{g:02x}{b:02x}\007"
+
+
+def word_text(w):
+    """The word of the day in full, for its detail box."""
+    en = w.get("en") or {}
+    out = [f"{en.get('word', '')}  {en.get('pron', '')}  · {en.get('pos', '')}", f"  {en.get('definition', '')}"]
+    out += [f"  • {x}" for x in en.get("examples") or [] if isinstance(x, str)]
+    if en.get("origin"):
+        out.append(f"  Origin: {en['origin']}")
+    for r in w.get("related") or []:
+        if not isinstance(r, dict):
+            continue
+        mark = {True: "✓ Wiktionary", False: "⚠ not on Wiktionary", None: "unchecked"}.get(r.get("checked"))
+        out += ["", f"{(r.get('lang') or '').upper()}  {' '.join(x for x in (r.get('article'), r.get('word')) if x)}"
+                f"  · {r.get('pos', '')}  · {mark}",
+                f"  {r.get('definition', '')} — {r.get('definition_en', '')}"]
+        out += [f"  • {x.get('text', '')} — {x.get('en', '')}" for x in r.get("examples") or [] if isinstance(x, dict)]
+        if r.get("gloss"):
+            out.append(f"  Wiktionary: {r['gloss']}")
+    return "\n".join(out)
+
+
+def word_lines(detail=False, width=None):
+    """Word of the day: the English word, then each learner word, a line each
+    with its short definition; zoomed (z or Enter), all of it: pronunciation,
+    origin, examples, Wiktionary's gloss."""
+    with lock:
+        w = word
+    if not w:
+        return [(f"{BOLD}Word of the day{RESET}", None)] + LOADING
+    error = f" {RED}{w['error']}{RESET}" if w.get("error") else ""
+    if not w.get("en"):
+        return [(f"{BOLD}Word of the day{RESET}{error}", None)]
+    theme = f" {DIM}· {w.get('theme', '')}{RESET}" if w.get("theme") else ""
+    lines = [(f"{BOLD}Word of the day{RESET}{theme}" + ("" if detail else f" {DIM}(z for more){RESET}") + error, None)]
+    if detail:
+        wrap = max(30, min((width or 100) - 4, 100))
+        for para in word_text(w).split("\n"):
+            indent = " " * (len(para) - len(para.lstrip(" ")) + (2 if para.lstrip().startswith("•") else 0))
+            lines += [(f"  {l}", None) for l in textwrap.wrap(para, wrap, subsequent_indent=indent)] or [("", None)]
+        return lines
+    zoom = {"zoom": True}
+    en = w.get("en") or {}
+    lines.append((f"  {DIM}EN{RESET} {BOLD}{en.get('word', '')}{RESET}  {DIM}{en.get('pos', '')}{RESET}  {en.get('definition', '')}", zoom))
+    for r in w.get("related") or []:
+        if isinstance(r, dict):
+            warn = f" {YELLOW}?{RESET}" if r.get("checked") is False else ""
+            name = " ".join(x for x in (r.get("article"), r.get("word")) if x)
+            short = re.split(r"[(;]", r.get("gloss") or "")[0].strip() or r.get("definition_en", "")  # Wiktionary's is short
+            lines.append((f"  {DIM}{(r.get('lang') or '').upper()}{RESET} {BOLD}{name}{RESET}{warn}  {short}", zoom))
+    return lines
+
+
+def today_band(lines, today, units, width):
+    """The zoomed Today's top (header, alerts, hours) on today's high's colour,
+    so the colours run unbroken from the top of the window."""
+    if not width or not today or today.get("high") is None:
+        return lines
+    bg = bg_code(temp_rgb(today["high"], units))
+    return [(shade(text, bg, width), action) for text, action in lines]
+
+
+BG_RE = re.compile(r"\033\[48;2;[0-9;]+m")
+
+
+def edged(text, width):
+    """text in a width-cell view line after the cursor column, as fit(" " +
+    text) does; a line that starts on a colour (the zoomed Today's) carries it
+    into the cursor column and the end."""
+    first = BG_RE.match(text)
+    if not first:
+        return fit(f" {text}", width)
+    body = clip(text, width - 1)
+    return f"{first.group(0)} {RESET}{body}{RESET}{BG_RE.findall(body)[-1]}{' ' * max(0, width - 1 - visible_len(body))}{RESET}"
+
+
+def margin(rgb, k, text=" "):
+    """k cells of text on rgb (the grid's edges take their day's colour)."""
+    return f"{bg_code(rgb)}{text * k}{RESET}" if rgb and k > 0 else " " * max(k, 0)
+
+
+def meeting_lines(detail=False, width=None):
+    with lock:
+        data, later, week, alerts = meetings, meetings_tomorrow, meetings_week, weather.get("alerts") or []
+        beyond = meetings_later
+        days, units, hours = weather.get("days") or [], weather.get("units"), weather.get("hours") or []
     now = time.time()
     synced = data.get("synced")
-    head = f"{BOLD}Today{RESET}"
+    today = next((d for d in days if isinstance(d, dict) and d.get("date") == time.strftime("%Y-%m-%d")), None)
+    grid = detail and (width or 0) >= WEEK_GRID_MIN
+    head = f"{BOLD}Today{RESET}" + (day_weather(today, units) if detail and not grid else weather_summary(days, units))
+    weather_lines = []
+    for a in alerts:
+        if isinstance(a, dict):
+            color, mark = WEATHER_MARK.get(a.get("kind"), (YELLOW, "⚠️"))
+            weather_lines.append((f"  {mark} {color}{a.get('text', '')}{RESET}", None))
+    if not detail:  # the next few days at a glance (zoomed, the agenda shows each)
+        weather_lines += outlook_line(days, units)
+    if detail and hours:  # zoomed (z): the next 24 hours, then the calendar
+        weather_lines += hour_strip(hours, units) + [("", None)]
+    by_date = {d.get("date"): d for d in days if isinstance(d, dict)}
+    tomorrow = (datetime.date.today() + datetime.timedelta(days=1)).isoformat()
+    ahead = [(tomorrow, later)] + sorted((week or {}).items())
+    if grid:  # wide enough: a calendar, with as many days as the window has room for
+        first = datetime.date.today()
+        known = {**beyond, **(week or {}), tomorrow: later, first.isoformat(): data}
+        cols = []
+        while (date := (first + datetime.timedelta(days=len(cols))).isoformat()) in known:
+            cols.append((date, known[date]))
+        err = f" {RED}{data['error']}{RESET}" if data["error"] else ""
+        lines = today_band([(head + err, None)] + weather_lines, today, units, width)
+        # draw() keeps 4 lines for the header and the bottom edge
+        return lines + days_grid(cols, by_date, width, shutil.get_terminal_size().lines - 4 - len(lines), now, units)
     if data["error"]:
-        return [(f"{head} {RED}{data['error']}{RESET}", None)]
+        return [(f"{head} {RED}{data['error']}{RESET}", None)] + weather_lines
     if synced:
         # "synced" is when the calendar source last changed, so an old time is
         # normal; it's only stale when the command says its source isn't running.
@@ -2499,13 +3069,11 @@ def meeting_lines(detail=False):
             head += f" {DIM}last change {synced[11:16]}{RESET}"
         else:
             head += f" {RED}the calendar app isn't running — showing the copy from {synced[11:16]}{RESET}"
-    lines = [(head, None)]
+    lines = [(head, None)] + weather_lines
+    first = len(lines)
     upcoming = None
     for e in data["events"]:
-        action = {"detail": (f"{e['start'][11:16]}–{e['end'][11:16]}"
-                             + (f" · {e['location']}" if e.get("location") else ""), e["title"])}
-        if e.get("meet"):
-            action["open"] = e["meet"]
+        action = meeting_action(e, f"{e['start'][11:16]}–{e['end'][11:16]}")
         if e["allday"]:
             lines.append((f"  {DIM}all day{RESET}      {e['title']}", None))
             continue
@@ -2529,21 +3097,38 @@ def meeting_lines(detail=False):
             lines.append((f"  {span}  {e['title']}{soon}", action))
         if detail:
             lines += meeting_extra(e)
-    if len(lines) == 1:
+    if len(lines) == first:
         lines.append((f"  {DIM}no meetings{RESET}", None))
-    if detail:
-        lines += [("", None), (f"{BOLD}Tomorrow{RESET}", None)]
-        for e in later.get("events", []):
-            span = "all day    " if e["allday"] else f"{e['start'][11:16]}–{e['end'][11:16]}"
-            action = {"detail": (span, e["title"])}
-            if e.get("meet"):
-                action["open"] = e["meet"]
-            personal = not e["allday"] and not is_meeting(e)
-            lines.append((f"  {DIM if personal else ''}{span}  {e['title']}"
-                          + (f"  · personal{RESET}" if personal else ""), action))
-            lines += meeting_extra(e)
-        if not later.get("events"):
-            lines.append((f"  {DIM}no meetings{RESET}", None))
+    if not detail:  # a glance at tomorrow: its first event with a time
+        e = next((e for e in later.get("events", []) if not e.get("allday")), None)
+        if e:
+            span = f"{e['start'][11:16]}–{e['end'][11:16]}"
+            action = meeting_action(e, "tomorrow " + span)
+            lines.append((f"  {DIM}tomorrow {span}  {e['title']}{RESET}", action))
+    if detail and not grid:  # narrow: the week ahead as a list, each day's weather and events
+        if width and today and today.get("high") is not None:  # today's events on today's colours
+            lines[:first] = today_band(lines[:first], today, units, width)
+            block = lines[first:]
+            lines[first:] = [(shade(text, bg_code(bg), width, sp), action) for (text, action), bg, sp in
+                             zip(block, day_bgs(today, units, len(block)), day_specks(today, today["date"], len(block)))]
+        for date, day in ahead:
+            try:
+                label = time.strftime("%a %-d %b", time.strptime(date, "%Y-%m-%d"))
+            except ValueError:
+                continue
+            label = f"Tomorrow {DIM}{label}{RESET}" if date == tomorrow else label
+            block = [(f"{BOLD}{label}{RESET}" + day_weather(by_date.get(date), units), None)] + day_event_lines(day)
+            w = by_date.get(date) or {}
+            if not width or w.get("high") is None:
+                lines += [("", None)] + block
+                continue
+            # the day on its colours, as in the calendar, under a rule from the day before
+            before = by_date.get((datetime.date.fromisoformat(date) - datetime.timedelta(days=1)).isoformat()) or {}
+            prev = [(before["date"] if before.get("high") is not None else date, {})]
+            lines.append(row_border(prev, [(date, day)], by_date, width, units))
+            bgs, specks = day_bgs(w, units, len(block)), day_specks(w, date, len(block))
+            lines += [(shade(text, bg_code(bg), width, sp), action)
+                      for (text, action), bg, sp in zip(block, bgs, specks)]
     return lines
 
 
@@ -2936,9 +3521,13 @@ def _section_lines(name, rows, detail=False, width=None, history=False):
     if name == "you":
         return you_lines(detail, width)
     if name == "today":
-        return meeting_lines(detail)
+        return meeting_lines(detail, width)
+    if name == "word":
+        return word_lines(detail, width)
     if name == "needs":
         return needs_lines(detail, width)
+    if name == "links":
+        return links_lines(detail, width)
     if name == "standup":
         return standup_lines(detail, width)
     if name == "sessions":
@@ -2949,6 +3538,10 @@ def _section_lines(name, rows, detail=False, width=None, history=False):
         return notes_lines(detail, width)
     if name == "mail":
         return mail_lines(detail, width)
+    if name in CUSTOM and is_mail(name):
+        return mail_lines(detail, width, name)
+    if name in CUSTOM:
+        return custom_lines(name, detail, width)
     if name == "reminders":
         return reminder_lines(detail, width)
     if name == "projects":
@@ -2988,27 +3581,124 @@ def _section_lines(name, rows, detail=False, width=None, history=False):
     return []
 
 
-VIEW_SECTIONS = {"Now": ("you", "today", "standup", "needs", "reminders", "sessions", "projects", "pinned", "tasks"),
-                 "Work": ("slack", "notifications", "mail", "notes", "prs", "boards", "jira", "jira_created", "recent"),
-                 # the System view (v from the task view): its two columns
-                 "System": ("system", "top_cpu", "apps", "top_mem"),
-                 "Containers": ("docker", "kube")}
+DEFAULT_LAYOUT = {"Now": ("you", "today", "word", "standup", "needs", "links", "reminders", "sessions", "projects", "pinned", "tasks"),
+                  "Work": ("slack", "notifications", "mail", "notes", "prs", "boards", "jira", "jira_created", "recent")}
+# The System view (v from the task view): its two columns, fixed, not part of [layout]
+SYSTEM_SECTIONS = {"System": ("system", "top_cpu", "apps", "top_mem"),
+                   "Containers": ("docker", "kube")}
+assert set(sum((*DEFAULT_LAYOUT.values(), *SYSTEM_SECTIONS.values()), ())) == cfg.BUILTIN_SECTIONS
+_CLASHES = [k for k in CUSTOM if k in cfg.BUILTIN_SECTIONS]
+for _k in _CLASHES:  # a built-in section's name: the built-in one wins
+    del CUSTOM[_k]
+DEFAULT_LAYOUT["Work"] += tuple(CUSTOM)  # [sections] not placed by [layout]: at the end of Work
 # Sections whose source isn't set up are left out: the board (PRs, Jira), the
 # calendar and mail commands, and the notification log (Linux capture).
-_SOURCE = {"today": bool(cfg.get("commands", "calendar")), "mail": bool(cfg.get("commands", "mail")),
+_SOURCE = {"today": bool(cfg.get("commands", "calendar")), "word": bool(cfg.get("commands", "word")), "mail": bool(cfg.get("commands", "mail")),
            "reminders": bool(REMINDERS_CMD), "projects": bool(cfg.config().get("projects")),
            "prs": cfg.BOARD, "boards": cfg.BOARD, "jira": cfg.BOARD, "jira_created": cfg.BOARD, "recent": cfg.BOARD,
            "needs": bool(cfg.get("triage", "enabled")),
+           "links": bool(cfg.get("triage", "enabled") and MAIL_CMD),
            "standup": bool(cfg.get("standup", "enabled")) and cfg.BOARD,
            "slack": os.path.exists(NOTIFICATIONS) or bool(cfg.get("notifications", "capture")),
            "notifications": os.path.exists(NOTIFICATIONS) or bool(cfg.get("notifications", "capture")),
            "docker": bool(shutil.which("docker")), "kube": bool(shutil.which("kubectl") or shutil.which("k3d")),
            "system": os.path.exists("/proc/meminfo"), "top_cpu": os.path.exists("/proc/meminfo"),
            "top_mem": os.path.exists("/proc/meminfo"), "apps": os.path.exists("/proc/meminfo")}
-VIEW_SECTIONS = {view: tuple(n for n in names if _SOURCE.get(n, True)) for view, names in VIEW_SECTIONS.items()}
-SECTION_TITLES = {"you": "You", "today": "Today", "standup": "Standup", "needs": "Needs you", "reminders": "Reminders", "projects": "Projects", "sessions": "Sessions", "docker": "Docker", "kube": "Kubernetes", "system": "System", "top_cpu": "Busiest processes", "top_mem": "Biggest processes", "apps": "Memory by program",
+# The sections that already cap their rows: max sets that cap (for projects,
+# per group; for notes, the snippets). Any other section with a max is cut
+# after that many entries, with a "+N more" line that zooms.
+_LIMIT_GLOBALS = {"reminders": "REMINDERS_MAX", "mail": "MAIL_MAX", "projects": "PROJECTS_MAX", "slack": "SLACK_MAX",
+                  "notifications": "NOTIFY_MAX", "notes": "NOTES_SNIPPETS_MAX", "jira_created": "JIRA_CREATED_MAX"}
+
+
+LAYOUT_FILE = os.path.join(cfg.STATE_DIR, "layout.json")  # the ! editor's layout; it wins over [layout]
+_LIMIT_DEFAULTS = {name: globals()[g] for name, g in _LIMIT_GLOBALS.items()}
+
+
+def read_layout(conf, where="[layout]"):
+    """[layout] (or the editor's file): per view ("Now", "Work"), the sections
+    in order, each {name = "...", max = N, hidden = true} (max and hidden
+    optional; a bare "name" works too). A view that isn't set keeps its
+    default; a section left out of a set view is hidden at the end of its
+    default view. Returns ({view: [{"name", "max", "hidden"}]} with every
+    section once, problems)."""
+    if not isinstance(conf, dict):
+        full, problems = read_layout({})
+        return full, problems + [f"{where} should be a table: Now = [...] and Work = [...]"]
+    known = {n for names in DEFAULT_LAYOUT.values() for n in names}
+    problems = [f"{where} {view}: no such view (views: {', '.join(DEFAULT_LAYOUT)})"
+                for view in conf if view not in DEFAULT_LAYOUT]
+
+    def entry(e):
+        if isinstance(e, str):
+            return e, None, False
+        if isinstance(e, dict):
+            name = e.get("name")
+            return (name if isinstance(name, str) else None), e.get("max"), bool(e.get("hidden"))
+        return None, None, False
+
+    # A section moved into a set view leaves the default of a view that isn't set.
+    moved = {entry(e)[0] for v in conf.values() if isinstance(v, list) for e in v}
+    full, placed = {}, {}
+    for view, default in DEFAULT_LAYOUT.items():
+        entries = conf.get(view)
+        if entries is None:
+            entries = [n for n in default if n not in moved]
+        elif not isinstance(entries, list):
+            problems.append(f"{where} {view}: should be a list of sections")
+            entries = []
+        full[view] = []
+        for e in entries:
+            name, cap, hidden = entry(e)
+            if name not in known:
+                problems.append(f"{where} {view}: unknown section {name if name else e!r}")
+                continue
+            if name in placed:
+                problems.append(f"{where} {view}: {name} is already in {placed[name]}")
+                continue
+            if cap is not None and (isinstance(cap, bool) or not isinstance(cap, int) or cap < 1):
+                problems.append(f"{where} {name}: max should be a whole number above 0")
+                cap = None
+            placed[name] = view
+            full[view].append({"name": name, "max": cap, "hidden": hidden})
+    for view, default in DEFAULT_LAYOUT.items():  # the rest: hidden, where they'd be by default
+        full[view] += [{"name": n, "max": None, "hidden": True} for n in default if n not in placed]
+    return full, problems
+
+
+def apply_layout(full):
+    """Make full (read_layout's) the layout the views draw: shown sections
+    whose source is set up, and their row limits."""
+    global VIEW_SECTIONS, SECTION_LIMITS
+    VIEW_SECTIONS = {view: tuple(e["name"] for e in entries if not e["hidden"] and _SOURCE.get(e["name"], True))
+                     for view, entries in full.items()}
+    VIEW_SECTIONS.update({view: tuple(n for n in names if _SOURCE.get(n, True)) for view, names in SYSTEM_SECTIONS.items()})
+    SECTION_LIMITS = {e["name"]: e["max"] for entries in full.values() for e in entries if e["max"]}
+    for name, g in _LIMIT_GLOBALS.items():
+        globals()[g] = SECTION_LIMITS.get(name, _LIMIT_DEFAULTS[name])
+
+
+def load_layout():
+    """The editor's saved layout if there is one, else [layout] from the config."""
+    try:
+        with open(LAYOUT_FILE) as f:
+            return read_layout(json.load(f), "layout.json")
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError) as e:
+        full, problems = read_layout(cfg.config().get("layout", {}))
+        return full, problems + [f"can't read {LAYOUT_FILE.replace(HOME, '~', 1)}: {e}"]
+    return read_layout(cfg.config().get("layout", {}))
+
+
+LAYOUT, LAYOUT_PROBLEMS = load_layout()
+apply_layout(LAYOUT)
+LAYOUT_PROBLEMS += [f"[sections.{k}]: {k} is a built-in section; pick another name" for k in _CLASHES]
+LAYOUT_PROBLEMS += list(dict.fromkeys(cfg.SECTION_PROBLEMS))  # the collector may have read [sections] too
+SECTION_TITLES = {"you": "You", "today": "Today", "word": "Word of the day", "standup": "Standup", "needs": "Needs you", "links": "Links", "reminders": "Reminders", "projects": "Projects", "sessions": "Sessions", "docker": "Docker", "kube": "Kubernetes", "system": "System", "top_cpu": "Busiest processes", "top_mem": "Biggest processes", "apps": "Memory by program",
                   "notifications": "Notifications", "slack": "Slack", "mail": "Mail", "notes": "Notes", "prs": "PRs", "boards": "Boards", "jira": "Jira: assigned to me", "jira_created": "Jira: created by me", "recent": "Recently closed", "tasks": "Tasks",
                   "pinned": "Now (pinned tasks)"}
+SECTION_TITLES.update({k: c["title"] for k, c in CUSTOM.items() if k not in SECTION_TITLES})
 
 
 def search_lines(lines, query, deep=False):
@@ -3101,10 +3791,22 @@ def task_view_lines(fn, *args):
         return [(f"{RED}task view error: {type(e).__name__}: {e}{RESET}", None)]
 
 
+def cap_lines(lines, cap):
+    """The heading and the first cap entries (an actionable line and the
+    detail lines under it), then "+N more · z for all"."""
+    starts = [i for i, (_, action) in enumerate(lines) if i and action]
+    if len(starts) <= cap:
+        return lines
+    return lines[:starts[cap]] + [(f"  {DIM}+{len(starts) - cap} more · z for all{RESET}", {"zoom": True})]
+
+
 def view_lines(view, rows):
     lines = []
     for name in VIEW_SECTIONS[view]:
-        part = section(section_lines(name, rows), name)
+        part = section_lines(name, rows)
+        if name in SECTION_LIMITS and name not in _LIMIT_GLOBALS and not is_mail(name):
+            part = cap_lines(part, SECTION_LIMITS[name])
+        part = section(part, name)
         if part:
             if lines:
                 lines.append(("", None))
@@ -3153,7 +3855,10 @@ class Ui:
         self.split = 0     # last screen column of the left view when side by side, else 0
         self.flash = None  # (message, until) shown in the key line
         self.prompt = None  # {"label", "text", "done": fn(text)} — a one-line input
-        self.confirm = None  # (question, fn) — y runs fn, anything else cancels
+        self.confirm = None  # (question, fn) — y runs fn, anything else cancels; (…, True): asked in a box (mail)
+        self.mail_at = {}  # view -> the selected mail's id, kept selected when mail comes in above it
+        self.mail_list = None  # what the zoomed list was last filled with (section, filter, search)
+        self.editor = None  # ! : {"full", "orig", "col", "row": [n, n]} while the layout editor is open
 
     def say(self, message, secs=4):
         self.flash = (message, time.time() + secs)
@@ -3186,7 +3891,7 @@ class Ui:
         self.move(delta)
 
     def switch(self, delta=1):
-        if self.zoom == "mail" and MAIL_VIEWER and delta > 0:
+        if is_mail(self.zoom) and MAIL_VIEWER and delta > 0:
             self.preview_focus = True  # into the preview (Tab/h/Esc: back to the list)
         if self.zoom:
             return
@@ -3275,7 +3980,7 @@ class Ui:
         if v == 3:
             self.tview = 3
 
-        mail_zoom = self.zoom == "mail" and MAIL_CMD
+        mail_zoom = is_mail(self.zoom) and MAIL_CMD
 
         def done(text):  # Enter keeps the filter and the match ↑↓ chose
             if mail_zoom and text:  # in Mail, Enter also searches every folder on the server
@@ -3525,19 +4230,27 @@ class Ui:
         mb = self.mailbox
         box_w, box_h = max(30, width - 6), max(8, height - 4)
         row, col = 3, (width - box_w) // 2  # 1-based row of the top border, 0-based column
-        inner_w, inner_h = box_w - 4, box_h - 4
+        info = _mail_info.get(mb["id"]) or {}
+        # From, To, Cc… once the mail is in (until then the sender from the list)
+        heads = info.get("headers") or [("From", mb["from"])]
+        heads = heads[:max(1, box_h - 8)]
+        top = row + 1 + len(heads)  # the first row of the mail itself
+        inner_w, inner_h = box_w - 4, box_h - 3 - len(heads)
+        mb["page"] = max(1, inner_h - 2)  # space/b: a page, with 2 lines over from the last
         title = clip(f"{BOLD}{mb['subject']}{RESET}{CYAN}", box_w - 8)
-        keys = ("j/k ↑↓ space scroll · d delete · s save · " + ("" if mb["net"] or not RENDER_CMD else "i images · ")
+        keys = ("j/k ↑↓ space scroll · d delete · A archive · s save PDF · x all from sender · " + ("H mail · " if mb.get("raw") else "H headers · ")
+                + ("1-9 open link · l mail · " if mb.get("links") else "l links · ") + ("" if mb["net"] or not RENDER_CMD else "i images · ")
                 + "o browser · f full screen · q close")
-        out = [f"\033[{row};{col + 1}H{CYAN}╭─ {title} " + "─" * max(0, box_w - 5 - visible_len(title)) + f"╮{RESET}",
-               f"\033[{row + 1};{col + 1}H{CYAN}│{RESET} {fit(DIM + mb['from'] + RESET, inner_w)} {CYAN}│{RESET}"]
-        for r in range(row + 2, row + box_h - 1):
+        out = [f"\033[{row};{col + 1}H{CYAN}╭─ {title} " + "─" * max(0, box_w - 5 - visible_len(title)) + f"╮{RESET}"]
+        for i, (name, value) in enumerate(heads):
+            out.append(f"\033[{row + 1 + i};{col + 1}H{CYAN}│{RESET} "
+                       f"{fit(f'{DIM}{name + chr(58):<9}{RESET}{value}', inner_w)} {CYAN}│{RESET}")
+        for r in range(top, row + box_h - 1):
             out.append(f"\033[{r};{col + 1}H{CYAN}│{RESET}{' ' * (box_w - 2)}{CYAN}│{RESET}")
         html = mail_html(mb["id"], mb["html"])
         kind, what = mail_view(mb["id"], html, mb["net"])
         if kind == "busy" and mb["net"]:  # the plain rendering while the images load
             kind, what = mail_view(mb["id"], True)
-        info = _mail_info.get(mb["id"]) or {}
         if info and not mb.get("save") and (kind == "busy" or kind == "failed" and mb["html"] is None):
             kind, what = "text", info["text"]  # its text while it renders (or if it can't); s waits for it
         if info.get("has_html") and RENDER_CMD:
@@ -3546,19 +4259,23 @@ class Ui:
             # s asked for it; now it's there (with images: once they've loaded)
             mb["save"] = False
             self.say(save_mail(mb, kind, what), 4)
+        if mb.get("raw"):  # H: every header as it came, in place of the mail
+            kind, what = ("text", info["raw_headers"]) if info.get("raw_headers") else ("busy", None)
+        elif mb.get("links"):  # l: its trusted links, numbered
+            kind, what = ("text", viewer_module().links_text(info["links"])) if info.get("links") else ("busy", None)
         seq = ""
         if kind == "text":
             lines = wrap_text(what, min(inner_w, 110))
             mb["total"] = len(lines)
             mb["scroll"] = max(0, min(mb["scroll"], mb["total"] - inner_h))
             left = col + 2 + max(0, (inner_w - min(inner_w, 110)) // 2)
-            seq = "".join(f"\033[{row + 2 + i};{left + 1}H{l}"
+            seq = "".join(f"\033[{top + i};{left + 1}H{l}"
                           for i, l in enumerate(lines[mb["scroll"]:mb["scroll"] + inner_h]))
         elif kind == "png":
-            seq, mb["total"] = place_png(what, row + 2, col + 2, inner_h, inner_w, mb["scroll"])
+            seq, mb["total"] = place_png(what, top, col + 2, inner_h, inner_w, mb["scroll"])
             mb["scroll"] = max(0, min(mb["scroll"], mb["total"] - inner_h))
         else:
-            seq = f"\033[{row + 3};{col + 4}H{DIM}{'no preview — o opens it in the browser' if kind == 'failed' else 'loading…'}{RESET}"
+            seq = f"\033[{top + 1};{col + 4}H{DIM}{'no preview — o opens it in the browser' if kind == 'failed' else 'loading…'}{RESET}"
         if kind in ("text", "png"):
             pct = 100 if mb["total"] <= inner_h else int(100 * (mb["scroll"] + inner_h) / mb["total"])
             keys += f" · {min(pct, 100)}%"
@@ -3638,6 +4355,19 @@ class Ui:
             self.selected[4] = self.offset[4] = 0
         self.lines[4] = task_view_lines("detail_lines", rows, task_id, width - 2)
 
+    def note_mail(self, v):
+        """Remember the mail under the cursor, before view v's lines are replaced."""
+        line = self.selected_line(v)
+        if line is not None:  # (an empty list, e.g. a failed fetch: still the mail from before)
+            self.mail_at[v] = self.lines[v][line][1].get("message_id")
+
+    def follow_mail(self, v):
+        """Back onto that mail in the new lines, if it's still there."""
+        mid = self.mail_at.get(v)
+        at = [n for n, a in enumerate(a for _, a in self.lines[v] if a) if mid and a.get("message_id") == mid]
+        if at:  # (a mail can be in two sections: the nearest)
+            self.selected[v] = min(at, key=lambda n: abs(n - self.selected[v]))
+
     def column(self, v, width, height, focused):
         """Render view v as exactly height lines of exactly width cells."""
         lines = self.lines[v]
@@ -3660,7 +4390,7 @@ class Ui:
             elif i == selected:
                 out.append(fit(f"{DIM}›{RESET}{text}", width))
             else:
-                out.append(fit(f" {text}", width))
+                out.append(edged(text, width))
         more = len(lines) - (self.offset[v] + height)
         if more > 0 and out:
             out[-1] = fit(f" {DIM}… {more} more below{RESET}", width)
@@ -3673,18 +4403,32 @@ class Ui:
         if self.zoom:
             # A search in Notifications looks through the whole capture log.
             history = self.zoom == "notifications" and bool(self.query())
+            shown = (self.zoom, self.query(), id(mail_search))
+            if shown == self.mail_list:
+                self.note_mail(2)
+            else:  # another list: its cursor starts where it was put
+                self.mail_list = shown
+                self.mail_at.pop(2, None)
             self.lines[2] = search_lines(section_lines(self.zoom, rows, True, width - 2, history), self.query())
             if self.keep is not None:
                 actionable = [a for _, a in self.lines[2] if a]
                 if self.keep in actionable:
                     self.selected[2] = actionable.index(self.keep)
                 self.keep = None
+            else:
+                self.follow_mail(2)
         elif self.tasks:
             self.draw_tasks_lines(rows, width if not two else (width - 3) // 2)
         elif self.system:
             self.lines[5:7] = [view_lines(name, rows) for name in SYSTEM_VIEWS]
         else:
+            for v in (0, 1):
+                self.note_mail(v)
             self.lines[:2] = [view_lines(name, rows) for name in VIEWS]
+            for v in (0, 1):
+                self.follow_mail(v)
+        if not self.zoom:
+            self.mail_list = None
         return two
 
     def status(self, two):
@@ -3727,7 +4471,7 @@ class Ui:
         elif _deleting:
             subjects = list(_deleting.values())
             more = f" (+{len(subjects) - 1} more)" if len(subjects) > 1 else ""
-            keyline = f"{YELLOW}⏳ deleting: {subjects[0][:60]}{more}…{RESET}"
+            keyline = f"{YELLOW}⏳ moving: {subjects[0][:60]}{more}…{RESET}"
         else:
             keyline = f"{DIM}{keys}{RESET}"
         return tabs, keyline
@@ -3747,7 +4491,7 @@ class Ui:
         preview = ""
         if self.logview:
             body = self.logview_lines(width, body_height)
-        elif self.zoom == "mail" and MAIL_VIEWER and body_height >= 12:
+        elif is_mail(self.zoom) and MAIL_VIEWER and body_height >= 12:
             # The list on top, the selected mail below (Enter: in a box).
             list_height = body_height // 2
             rows = body_height - list_height - 1
@@ -3799,18 +4543,132 @@ class Ui:
             body = self.column(self.view, width, body_height, True)
 
         overlay = ""
-        if self.mailbox:
+        if self.editor:
+            row, col, box = editor_box(self.editor, width, height)
+            overlay = "".join(f"\033[{row + i + 1};{col + 1}H{line}" for i, line in enumerate(box))
+        elif self.mailbox:
             overlay = self.mailbox_lines(width, height)
         elif self.popup:
             row, col, box = self.popup_box(width, height)
             overlay = "".join(f"\033[{row + i + 1};{col + 1}H{line}" for i, line in enumerate(box))
-        if self.prompt or self.confirm:
+        if self.confirm and len(self.confirm) > 2 and not self.prompt:
+            overlay += viewer_module().ask_box(self.confirm[0], height, width)
+        elif self.prompt or self.confirm:
             ask = (f"{self.prompt['label']} {self.prompt['text']}█" if self.prompt
                    else f"{self.confirm[0]} [y/N]")
             overlay += f"\033[{height};1H\033[7m{fit(' ' + ask, width)}\033[0m"
         # (ESC[2J also frees the open mail's image: the overlay sends it again)
         sys.stdout.write("\033[H\033[2J" + "\n".join(header + body) + preview + overlay)
         sys.stdout.flush()
+
+
+# --- the layout editor (!) ---------------------------------------------------
+EDITOR_KEYS = "j/k move · Tab other column · space show/hide · J/K reorder · m to the other view · +/- rows · w save · r reset · Esc cancel"
+
+
+def editor_open(ui):
+    copy = json.loads(json.dumps(LAYOUT))
+    ui.editor = {"full": copy, "orig": json.loads(json.dumps(LAYOUT)), "col": 0, "row": [0, 0]}
+
+
+def editor_key(ui, key):
+    """A key in the layout editor: every change shows on the dashboard at once;
+    w keeps it (in LAYOUT_FILE), Esc puts it back."""
+    global LAYOUT
+    ed = ui.editor
+    views = list(DEFAULT_LAYOUT)
+    view = views[ed["col"]]
+    entries = ed["full"][view]
+    row = ed["row"][ed["col"]] = max(0, min(ed["row"][ed["col"]], len(entries) - 1))
+    cur = entries[row] if entries else None
+    if key in ("j", "down"):
+        ed["row"][ed["col"]] = min(row + 1, len(entries) - 1)
+    elif key in ("k", "up"):
+        ed["row"][ed["col"]] = max(row - 1, 0)
+    elif key in ("\t", "backtab", "h", "l", "left", "right"):
+        ed["col"] = 1 - ed["col"]
+    elif key == " " and cur:
+        cur["hidden"] = not cur["hidden"]
+    elif key in ("J", "K") and cur:
+        to = row + (1 if key == "J" else -1)
+        if 0 <= to < len(entries):
+            entries[row], entries[to] = entries[to], entries[row]
+            ed["row"][ed["col"]] = to
+    elif key == "m" and cur:
+        other = views[1 - ed["col"]]
+        entries.pop(row)
+        ed["full"][other].insert(min(ed["row"][1 - ed["col"]], len(ed["full"][other])), cur)
+        ed["col"] = 1 - ed["col"]
+    elif key in ("+", "=") and cur:
+        cur["max"] = (cur["max"] or _LIMIT_DEFAULTS.get(cur["name"], 5) - 1) + 1
+    elif key == "-" and cur:
+        cur["max"] = (cur["max"] or _LIMIT_DEFAULTS.get(cur["name"], 1)) - 1 or None
+    elif key in ("w", "\n", "\r"):
+        try:
+            os.makedirs(os.path.dirname(LAYOUT_FILE), exist_ok=True)
+            with open(LAYOUT_FILE, "w") as f:
+                json.dump({v: [{k: e[k] for k in ("name", "max", "hidden") if e[k]} for e in es]
+                           for v, es in ed["full"].items()}, f, indent=1)
+        except OSError as e:
+            ui.say(f"couldn't save the layout: {e}", 5)
+            return
+        LAYOUT, ui.editor = ed["full"], None
+        ui.say(f"layout saved ({LAYOUT_FILE.replace(HOME, '~', 1)}; r in ! goes back to the config's)", 4)
+        return
+    elif key == "r":
+        def reset():
+            global LAYOUT
+            try:
+                os.unlink(LAYOUT_FILE)
+            except FileNotFoundError:
+                pass
+            LAYOUT = read_layout(cfg.config().get("layout", {}))[0]
+            apply_layout(LAYOUT)
+            ui.editor = None
+            return "layout: back to [layout] in the config"
+        ui.confirm = ("Forget the edited layout and use the config's [layout]?", reset)
+        return
+    elif key in ("\033", "q"):
+        apply_layout(ed["orig"])
+        ui.editor = None
+        ui.say("layout unchanged", 2)
+        return
+    apply_layout(ed["full"])
+
+
+def editor_box(ed, width, height):
+    """The layout editor as (row, col, lines) to draw over the dashboard."""
+    box_width = max(40, min(width - 4, 84))
+    inner = box_width - 4
+    col_width = (inner - 3) // 2
+    columns = []
+    for c, (view, entries) in enumerate(ed["full"].items()):
+        out = [f"{BOLD}{view}{RESET}"]
+        for r, e in enumerate(entries):
+            name = e["name"]
+            title = SECTION_TITLES.get(name, name)
+            mark = f"{DIM}·{RESET}" if e["hidden"] else f"{GREEN}✓{RESET}"
+            cap = f"{DIM}max {e['max']}{RESET}" if e["max"] else ""
+            note = f"{DIM}not set up{RESET}" if not _SOURCE.get(name, True) else ""
+            text = f"{mark} {DIM if e['hidden'] or note else ''}{fit(title, col_width - 14)}{RESET} {cap or note}"
+            if c == ed["col"] and r == ed["row"][c]:
+                text = f"\033[7m{fit(ANSI.sub('', text), col_width)}\033[0m"
+            out.append(text)
+        columns.append(out)
+    rows = max(len(x) for x in columns)
+    room = max(3, height - 8)
+    sel = ed["row"][ed["col"]] + 1
+    top_row = max(0, min(sel - room // 2, rows - room))
+    body = []
+    for i in range(top_row, min(rows, top_row + room)):
+        l, r = (col[i] if i < len(col) else "" for col in columns)
+        body.append(f"{fit(l, col_width)} {DIM}│{RESET} {fit(r, col_width)}")
+    keys = textwrap.wrap(EDITOR_KEYS, inner)
+    title = "Layout"
+    top = f"{CYAN}╭─ {BOLD}{title}{RESET}{CYAN} " + "─" * max(0, box_width - 5 - len(title)) + f"╮{RESET}"
+    lines = [top] + [f"{CYAN}│{RESET} {fit(x, inner)} {CYAN}│{RESET}" for x in body + [""] + [f"{DIM}{k}{RESET}" for k in keys]]
+    lines.append(f"{CYAN}╰" + "─" * (box_width - 2) + f"╯{RESET}")
+    return max(2, (height - len(lines)) // 3), max(0, (width - box_width) // 2), lines
 
 
 _launched = {}  # folder -> when Enter on Projects started Claude there
@@ -3875,6 +4733,23 @@ def mail_view(message_id, html=False, network=False):
     return "busy", None
 
 
+def mail_headers(msg):
+    """[(name, value)] for the top of the mail box: From, To, Cc, Reply-To
+    (when it isn't From) and Date, decoded, one line each, cleaned."""
+    out = []
+    for name in ("From", "To", "Cc", "Reply-To", "Date"):
+        try:
+            value = msg.get(name)
+            if name == "Date" and value is not None and getattr(value, "datetime", None):
+                value = value.datetime.astimezone().strftime("%Y-%m-%d %H:%M (%a)")
+        except (TypeError, ValueError):  # a malformed header: show it as it came
+            value = msg.get(name, failobj=None)
+        value = cfg.clean(re.sub(r"\s+", " ", str(value or ""))).strip()
+        if value and not (name == "Reply-To" and out and value == out[0][1]):
+            out.append((name, value))
+    return out
+
+
 def _mail_worker(message_id, path, render, network):
     """Fetch the mail (once) and, if render, render it."""
     import email
@@ -3898,7 +4773,14 @@ def _mail_worker(message_id, path, render, network):
             plain = good if good is not None else (text if text and len(text.split()) >= len(
                 v.html_text(source).split()) / 2 else v.html_text(source))
             # cleaned: mail text must not reach the terminal with escape sequences
-            info = {"text": cfg.clean(plain) or "(no text)", "has_html": bool(source),
+            raw_head = re.split(rb"\r?\n\r?\n", r.stdout, maxsplit=1)[0]
+            try:
+                links = v.mail_links(msg, cfg.get("mail", "link_sites"), cfg.get("mail", "auth_server"))
+            except Exception:  # noqa: BLE001 - odd HTML or headers mustn't stop the mail from showing
+                cfg.log_error("mail links")
+                links = {"links": [], "others": [], "sender": ""}
+            info = {"text": cfg.clean(plain) or "(no text)", "has_html": bool(source), "links": links,
+                    "headers": mail_headers(msg), "raw_headers": cfg.clean(raw_head.decode("utf-8", "replace")),
                     "designed": bool(source) and good is None,
                     "source": source or f"<pre>{_html.escape(text or '')}</pre>", "cids": cids}
             if len(_mail_info) > 200:
@@ -3928,22 +4810,84 @@ def _mail_worker(message_id, path, render, network):
         _preview["busy"] = None
 
 
-def save_mail(mb, kind, what):
-    """Save the open mail to SAVE_DIR as shown (the rendering as PNG, a text-only
-    mail as .txt), named "YYYY-MM-DD From - Subject"."""
-    if kind == "failed":
-        return "couldn't render it, so nothing saved"
+def save_name(mb):
+    """"YYYY-MM-DD From - Subject", as a file name."""
     when = re.search(r"\d{4}-\d\d-\d\d", mb["from"])
     sender = re.sub(r"\s*<[^>]*>|\s*·.*", "", mb["from"]).strip(' "')
     name = f"{when.group(0) if when else time.strftime('%Y-%m-%d')} {sender[:40]} - {mb['subject'][:80]}"
     name = re.sub(r"[/\\\x00-\x1f\x7f]+", "-", name.replace(":", "")).strip(" .-") or "mail"
-    ext = ".png" if kind == "png" else ".txt"
+    while len(name.encode()) > 150:  # file names end at 255 bytes; an attachment's name comes after it
+        name = name[:-1]
+    return name.strip(" .-")
+
+
+def free_path(name, ext):
+    """SAVE_DIR/name+ext, numbered if it's taken: never overwrite."""
     os.makedirs(SAVE_DIR, exist_ok=True)
     path, n = os.path.join(SAVE_DIR, name + ext), 1
-    while os.path.exists(path):  # never overwrite
+    while os.path.exists(path):
         n += 1
         path = os.path.join(SAVE_DIR, f"{name} {n}{ext}")
+    return path
+
+
+def save_pdf_in_background(ui, wakes, mb):
+    """s: the mail as a PDF (with its remote images if they're shown), its
+    attachments next to it. A renderer that prints no PDFs: save_mail."""
+    info, name = _mail_info[mb["id"]], save_name(mb)
+
+    def run():
+        import email
+        import email.policy
+        import tempfile
+        try:
+            v = viewer_module()
+            headers = [("Subject", mb["subject"])] + (info.get("headers") or [("From", mb["from"])])
+            with tempfile.TemporaryDirectory(prefix="mausi-save-") as work:
+                pdf = v.render_pdf(RENDER_CMD, v.print_html(info["source"], info["cids"], headers, mb["net"]), work, mb["net"])
+                if not pdf:
+                    if info["has_html"] and not (mail_html(mb["id"], mb["html"]) or mb["net"]):
+                        mb["html"], mb["scroll"] = True, 0
+                    mb["save"] = True
+                    ui.say("no PDF from the renderer: saving it as shown…", 3)
+                    return
+                path = free_path(name, ".pdf")
+                shutil.copyfile(pdf, path)
+            said = f"saved: {path.replace(os.path.expanduser('~'), '~', 1)}"
+            try:
+                r = subprocess.run(MAIL_CMD + [f"--raw={mb['id']}"] + mail_folder_args(mb["id"]), capture_output=True, timeout=60)
+                if r.returncode != 0 or not r.stdout:
+                    raise OSError("the mail couldn't be fetched")
+                files = v.attachments(email.message_from_bytes(r.stdout, policy=email.policy.default))
+                for filename, data in files:
+                    stem, ext = os.path.splitext(filename)
+                    target = free_path(f"{name} - {stem}", ext)
+                    with open(target, "xb") as f:
+                        f.write(data)
+                    if sys.platform == "darwin":  # as a browser's download: macOS checks it before it opens
+                        subprocess.run(["xattr", "-w", "com.apple.quarantine", f"0081;{int(time.time()):x};mausi;", target],
+                                       capture_output=True)
+                if files:
+                    said += f" + {len(files)} attachment{'s' if len(files) > 1 else ''}"
+            except Exception as e:  # noqa: BLE001 - the PDF is there; say what isn't
+                cfg.log_error("mail attachments")
+                said += f" · NOT all attachments: {str(e)[:60]}"
+            ui.say(said, 6)
+        except Exception as e:  # noqa: BLE001 - say it rather than lose it with the thread
+            cfg.log_error("mail pdf")
+            ui.say(f"couldn't save it: {type(e).__name__}: {str(e)[:60]}", 5)
+        finally:
+            wakes[1].set()
+    threading.Thread(target=run, daemon=True).start()
+
+
+def save_mail(mb, kind, what):
+    """Save the open mail to SAVE_DIR as shown: the rendering as PNG, a
+    text-only mail as .txt."""
+    if kind == "failed":
+        return "couldn't render it, so nothing saved"
     try:
+        path = free_path(save_name(mb), ".png" if kind == "png" else ".txt")
         if kind == "png":
             shutil.copyfile(what[0], path)
         else:
@@ -3989,19 +4933,14 @@ def place_png(png, top_row, left_col, rows, width, scroll=0):
     left = left_col + (width - cols) // 2
     return (f"\033_Ga=t,f=100,t=f,i={PREVIEW_IMAGE},q=2;{base64.b64encode(path.encode()).decode()}\033\\"
             f"\033[{top_row};{left + 1}H\033_Ga=p,i={PREVIEW_IMAGE},x=0,y={y},w={w},"
-            f"h={max(1, min(h - y, int(shown * per_row)))},c={cols},r={shown},C=1,q=2\033\\"), total
+            f"h={max(1, min(h - y, int(shown * per_row)))},c={cols},r={shown},z={viewer_module().IMAGE_Z},C=1,q=2\033\\"), total
 
 
 def mail_preview(message_id, top_row, rows, width, scroll=0):
-    """The zoomed Mail section's bottom half: the selected mail, rendered if
-    it's a designed mail, else its text; from scroll rows down. Returns
-    (escapes, rows the whole of it takes)."""
-    kind, what = mail_view(message_id, mail_html(message_id))
-    if kind == "png":
-        return place_png(what, top_row, 2, rows, width - 4, scroll)
-    info = _mail_info.get(message_id)
-    if kind in ("busy", "failed") and info:
-        kind, what = "text", info["text"]  # while it renders (or if it can't)
+    """The zoomed Mail section's bottom half: the selected mail's text (Enter
+    shows it rendered), from scroll rows down. Returns (escapes, rows the
+    whole of it takes)."""
+    kind, what = mail_view(message_id)
     if kind != "text":
         return f"\033[{top_row};3H{DIM}{'no preview' if kind == 'failed' else 'loading…'}{RESET}", 0
     lines = wrap_text(what, max(20, min(width - 4, 110)))
@@ -4015,7 +4954,8 @@ def view_mail(message_id):
     fetched again once it's closed (it may have been deleted)."""
     viewer = os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), "bin", "mausi-mail-view")
     render = ["--render", shlex.join(RENDER_CMD)] if RENDER_CMD else []
-    r = subprocess.run(["kitty", "@", "launch", "--type=overlay", "--title", "mail", viewer, *render, f"--id={message_id}",
+    auth = [f"--auth-server={cfg.get('mail', 'auth_server')}"] if cfg.get("mail", "auth_server") else []
+    r = subprocess.run(["kitty", "@", "launch", "--type=overlay", "--title", "mail", viewer, *render, *auth, f"--id={message_id}",
                         "--", *MAIL_CMD],
                        capture_output=True, text=True)
     window = r.stdout.strip()
@@ -4025,21 +4965,106 @@ def view_mail(message_id):
     def wait():
         while subprocess.run(["kitty", "@", "ls", "--match", f"id:{window}"], capture_output=True).returncode == 0:
             time.sleep(1)
-        if ctx:
-            ctx.refresh("mail")
+        refresh_mail()
     threading.Thread(target=wait, daemon=True).start()
     return ""
 
 
+def open_cleanup(sender=""):
+    """x: the Inbox by sender, for deleting in bulk (bin/mausi-mail-cleanup), in
+    a kitty overlay; on a mail it starts with that sender's mails."""
+    script = os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), "bin", "mausi-mail-cleanup")
+    render = ["--render", shlex.join(RENDER_CMD)] if RENDER_CMD else []
+    auth = [f"--auth-server={cfg.get('mail', 'auth_server')}"] if cfg.get("mail", "auth_server") else []
+    r = subprocess.run(["kitty", "@", "launch", "--type=overlay", "--title", "mail cleanup", script, *render, *auth,
+                        *([f"--sender={sender}"] if sender else []), "--", *MAIL_CMD],
+                       capture_output=True, text=True)
+    window = r.stdout.strip()
+    if r.returncode != 0 or not window.isdigit():
+        return f"couldn't open the cleanup: {(r.stderr or r.stdout).strip()[:80]}"
+
+    def wait():
+        while subprocess.run(["kitty", "@", "ls", "--match", f"id:{window}"], capture_output=True).returncode == 0:
+            time.sleep(1)
+        refresh_mail()
+        if ctx:
+            ctx.refresh("mail_sync")
+    threading.Thread(target=wait, daemon=True).start()
+    return ""
+
+
+def refresh_mail():
+    """Fetch the Inbox and every [sections] mail folder again."""
+    if ctx:
+        for source in ["mail"] + [f"section:{key}" for key in CUSTOM if is_mail(key)]:
+            ctx.refresh(source)
+
+
 def mail_folder_args(message_id):
-    """--folder for a search result outside the Inbox: found at once."""
-    for m in (mail_search or {}).get("messages", []):
+    """--folder for a mail listed outside the Inbox: found at once."""
+    with lock:
+        listed = folder_mails()
+    for m in (mail_search or {}).get("messages", []) + listed:
         if m.get("message_id") == message_id and m.get("folder") and m["folder"] != "INBOX":
             return ["--folder", m["folder"]]
     return []
 
 
-_deleting = {}  # message id -> subject, while its delete runs
+def mail_is_list(message_id):
+    """Whether the listed mail has a List-Id or List-Unsubscribe (mausi-mail's "list")."""
+    with lock:
+        listed = list((mail or {}).get("messages") or []) + folder_mails()
+    listed += (mail_search or {}).get("messages") or []
+    return any(m.get("message_id") == message_id and m.get("list") for m in listed)
+
+
+def unsubscribe_offer(message_id):
+    """The mail's web List-Unsubscribe link (mausi-mail-view's unsubscribe_offer), or None."""
+    import email.parser
+    import email.policy
+    r = subprocess.run(MAIL_CMD + [f"--raw={message_id}"] + mail_folder_args(message_id),
+                       capture_output=True, timeout=30)
+    if r.returncode != 0 or not r.stdout:
+        return None
+    head = email.parser.BytesHeaderParser(policy=email.policy.compat32).parsebytes(r.stdout)
+    return viewer_module().unsubscribe_offer(head, cfg.get("mail", "auth_server"))
+
+
+def unsubscribe_in_background(ui, wakes, offer):
+    """One click when the mail offers it, else its page in the browser."""
+    def run():
+        try:
+            said = viewer_module().unsubscribe(offer, cfg.open_url)
+        except Exception as e:  # noqa: BLE001 - say it rather than lose it with the thread
+            said = f"couldn't unsubscribe: {type(e).__name__}: {str(e)[:60]}"
+        ui.say(said, 4)
+        wakes[1].set()
+    threading.Thread(target=run, daemon=True).start()
+    return f"unsubscribing from {offer['site']} …"
+
+
+_deleting = {}  # message id -> subject, while its delete (or archiving) runs
+
+
+def archive_mail_in_background(ui, wakes, message_id, subject):
+    """A: to the archive folder, in a thread like a delete. Nothing is asked:
+    it's a move, and search still finds the mail."""
+    if message_id in _deleting:
+        return "already moving it"
+    _deleting[message_id] = subject
+
+    def run():
+        try:
+            said = delete_mail(message_id, subject, "archive")
+        except Exception as e:  # noqa: BLE001 - say it rather than lose it with the thread
+            said = f"couldn't archive it: {type(e).__name__}: {str(e)[:60]}"
+        finally:
+            _deleting.pop(message_id, None)
+        ui.say(said, 4)
+        wakes[1].set()
+    threading.Thread(target=run, daemon=True).start()
+    wakes[1].set()
+    return None
 
 
 def delete_mail_in_background(ui, wakes, message_id, subject):
@@ -4050,38 +5075,49 @@ def delete_mail_in_background(ui, wakes, message_id, subject):
     _deleting[message_id] = subject
 
     def run():
+        offer, deleted = None, False
         try:
+            if mail_is_list(message_id):  # read before the delete: the cached copy goes with it
+                try:
+                    offer = unsubscribe_offer(message_id)
+                except Exception:  # noqa: BLE001 - the delete still counts
+                    offer = None
             said = delete_mail(message_id, subject)
+            deleted = said.startswith("deleted")
         except Exception as e:  # noqa: BLE001 - say it rather than lose it with the thread
             said = f"couldn't delete it: {type(e).__name__}: {str(e)[:60]}"
         finally:
             _deleting.pop(message_id, None)
         ui.say(said, 4)
+        if deleted and offer and not (ui.confirm or ui.prompt):
+            ui.confirm = (viewer_module().unsubscribe_question(offer),
+                          lambda: unsubscribe_in_background(ui, wakes, offer), True)
         wakes[1].set()
     threading.Thread(target=run, daemon=True).start()
     wakes[1].set()
     return None
 
 
-def delete_mail(message_id, subject):
+def delete_mail(message_id, subject, verb="delete"):
+    """Move the mail to the trash (verb "archive": to the archive folder)."""
     try:
-        r = subprocess.run(MAIL_CMD + [f"--delete={message_id}"] + mail_folder_args(message_id),
+        r = subprocess.run(MAIL_CMD + [f"--{verb}={message_id}"] + mail_folder_args(message_id),
                            capture_output=True, text=True, timeout=30)
     except subprocess.TimeoutExpired:
-        return "no answer from the mail server in 30 s: it may or may not be deleted"
+        return f"no answer from the mail server in 30 s: it may or may not be {verb}d"
     if r.returncode != 0:
-        return f"couldn't delete it: {(r.stderr or r.stdout).strip()[:80]}"
+        return f"couldn't {verb} it: {(r.stderr or r.stdout).strip()[:80]}"
     if mail_search:
         mail_search["messages"] = [m for m in mail_search["messages"] if m.get("message_id") != message_id]
     with lock:
-        if mail:
+        for data in [mail] + [d for k, d in custom_data.items() if is_mail(k)]:
             for key in ("unread", "messages"):
-                if isinstance(mail.get(key), list):
-                    mail[key] = [m for m in mail[key] if m.get("message_id") != message_id]
+                if data and isinstance(data.get(key), list):
+                    data[key] = [m for m in data[key] if m.get("message_id") != message_id]
+    refresh_mail()
     if ctx:
-        ctx.refresh("mail")
         ctx.refresh("mail_sync")  # the local copy follows (if there is one)
-    return f"deleted: {subject[:60]}"
+    return f"{verb}d: {subject[:60]}"
 
 
 def perform(action, verb="open"):
@@ -4106,7 +5142,8 @@ def perform(action, verb="open"):
         proj = os.path.join(PROJECTS, re.sub(r"[^A-Za-z0-9]", "-", path))
         had = os.path.isdir(proj) and any(f.endswith(".jsonl") for f in os.listdir(proj))
         subprocess.run(["kitty", "@", "launch", "--type=tab", "--tab-title", f"💬 {name}", "--cwd", path,
-                        "--var", f"claude_title={name}", "claude", *(["--continue"] if had else [])],
+                        "--var", f"claude_title={name}", "claude", "--remote-control", name,
+                        *(["--continue"] if had else [])],
                        capture_output=True)
         return f"Claude in {name}" + (" (its last conversation)" if had else "")
     elif verb == "open" and action.get("tab"):
@@ -4154,7 +5191,10 @@ def perform(action, verb="open"):
         task_name = action.get("task") or (task["title"] if task else "")
         task_var = ["--var", f"claude_task={task_name}"] if task_name else []
         subprocess.run(["kitty", "@", "launch", "--type=tab", "--tab-title", f"💬 {name}", "--cwd", cwd,
-                        "--var", f"claude_title={name}", *task_var, "claude", prompt], capture_output=True)
+                        "--var", f"claude_title={name}", *task_var, "claude",
+                        # Named explicitly: a bare --remote-control takes the
+                        # prompt after it as its optional name.
+                        "--remote-control", name, prompt], capture_output=True)
     elif verb == "open" and action.get("k9s"):
         subprocess.run(["kitty", "@", "launch", "--type=tab", "--tab-title", action["name"], *action["k9s"]],
                        capture_output=True)
@@ -4174,7 +5214,7 @@ KEYS = {"\033[A": "up", "\033OA": "up", "\033[B": "down", "\033OB": "down",
 LOG_FKEYS = ("f4", "f5", "f6", "f7", "f8", "f9", "f10", "f11", "f12")
 
 
-HELP = """Keys work with or without Shift, except D and L.
+HELP = """Keys work with or without Shift, except D, L and (on a mail) A.
 
 Moving around
   ↑↓ / j k        move (mouse wheel too) · PgUp/PgDn ten rows
@@ -4202,7 +5242,8 @@ Moving around
   ?               this list · r refresh everything · q quit
 
 On the selected row
-  Enter           open it (link, tab, mail in Gmail…) or copy it
+  Enter           open it (link, tab, mail in Gmail…) or copy it; on a meeting
+                  with attendees: show them (Enter again joins)
   Space           details (j/k scroll, Enter opens, c copies — a task's whole
                   TASK.md, a task file's contents, else the text shown —
                   Esc/Space closes); on a task's file it shows the file
@@ -4210,12 +5251,19 @@ On the selected row
   w               worktree for its ticket (created if needed)
   s               shell: in the task's folder, or in the container / pod
   e               edit: the task's TASK.md, a snippet or a quick note
+  A               on a mail: archive it (the mail server's Archive folder)
+  x               mail cleanup: the Inbox by sender, to delete in bulk ·
+                  on a mail: everything from its sender, in every folder
+  s               in an open mail: save it as a PDF, with its attachments
+  l               in an open mail: its trusted links (verified sender, own
+                  site, [mail] link_sites); a number opens one
   o               on a mail: open it (commands.mail_open) · elsewhere: the web board
   R               new reminder: title [@list] [due today|tomorrow|YYYY-MM-DD]
   d               done: a task or reminder (asks first; on a done task: reopen
                   it) · dismiss a notification (also closes it on the desktop) ·
                   delete a snippet or quick note (asks first) ·
-                  on a Needs-you item: done (the next triage leaves it out; u undoes)
+                  on a Needs-you item: done (the next triage leaves it out; u undoes) ·
+                  on a link in Links: done (u undoes)
   D               dismiss all notifications (asks first)
 
 Tasks
@@ -4251,7 +5299,7 @@ Stages: PLAN ▸ DEV ▸ REVIEW ▸ FWD (forwarded to the final reviewer) ▸ VE
 # Keys work with or without Shift (a missed Shift never does something else),
 # except these: D (dismiss all) is the bigger version of d, and l already moves
 # right, so L (log energy) needs the Shift.
-CASED_KEYS = ("D", "L", "R")
+CASED_KEYS = ("A", "D", "L", "R")
 KEY_RE = re.compile(r"\033\[<[0-9;]*[mM]|\033\[[0-9;]*[~A-Za-z]|\033O[A-Z]|\033|.", re.S)
 # An escape sequence that hasn't ended yet, at the end of what was read.
 PARTIAL_RE = re.compile(rb"\033(?:\[<?[0-9;]*|O)?$")
@@ -4409,7 +5457,8 @@ class Wake:
 
 def on_context(name, entry):
     """A source has new data: hand it to the section globals the views read."""
-    global work_data, infra_data, system_data, mail, reminders, projects_data, meetings, meetings_tomorrow
+    global work_data, infra_data, system_data, mail, reminders, projects_data, meetings, meetings_tomorrow, meetings_week, weather, word
+    global meetings_later
     data, error = entry.get("data"), entry.get("error")
     with lock:
         # An error shows as before, in place of the section; the collector
@@ -4424,14 +5473,27 @@ def on_context(name, entry):
             mail = {"unread": [], "error": error} if error or data is None else dict(data, error=None)
         elif name == "projects":
             projects_data = {"groups": [], "error": error} if error or data is None else dict(data, error=None)
+        elif name.startswith("section:") and name[8:] in CUSTOM:
+            custom_data[name[8:]] = {"items": [], "unread": [], "error": error} if data is None else dict(data, error=error)
         elif name == "reminders":
             # one command failing leaves the others' items, with the error shown
             reminders = {"items": [], "error": error} if data is None else dict(data, error=error)
+        elif name == "weather":
+            if isinstance(data, dict):  # a failed fetch keeps the last alerts
+                weather = data
+        elif name == "word":
+            if isinstance(data, dict) and isinstance(data.get("en"), dict):  # a failed run keeps the last word
+                word = dict(data, error=error)
+            elif error:
+                word = {"error": error}
+        elif name == "calendar_later":
+            meetings_later = {k: v for k, v in (data or {}).items() if isinstance(v, dict)}
         elif name == "calendar":
             today = (data or {}).get("today") or {"events": [], "synced": None}
             meetings = dict(today, error=error if not today.get("events") and error else None)
             meetings.setdefault("running", True)
             meetings_tomorrow = (data or {}).get("tomorrow") or {"events": []}
+            meetings_week = {k: v for k, v in ((data or {}).get("week") or {}).items() if isinstance(v, dict)}
 
 
 def start_loops():
@@ -4468,12 +5530,18 @@ def main():
     tty.setcbreak(fd)
     sys.stdout.write("\033[?25l\033[?1000h\033[?1006h")  # hide cursor; report mouse buttons (wheel) as SGR
     ui = Ui(view)
+    if LAYOUT_PROBLEMS:
+        ui.say(LAYOUT_PROBLEMS[0] + (f" (+{len(LAYOUT_PROBLEMS) - 1} more: mausi-dash --check)" if len(LAYOUT_PROBLEMS) > 1 else ""), 15)
     rows = []
     last_poll = 0
     code = {"stamp": code_stamp(), "pending": None}
     restarting = False
+    tint = None
     try:
         while True:
+            if (t := window_tint()) and t != tint:  # the window takes the temperature's colour
+                sys.stdout.write(t)
+                tint = t
             # Keypresses redraw immediately; the session list is re-polled
             # (kitty @ ls + git per tab) only every SESSION_REFRESH seconds.
             if time.time() - last_poll >= SESSION_REFRESH:
@@ -4521,7 +5589,7 @@ def main():
         for lv in ui.logviews:  # quit or restart: no log follower outlives the dashboard
             lv["stream"].stop()
         termios.tcsetattr(fd, termios.TCSADRAIN, saved)
-        sys.stdout.write("\033[?1006l\033[?1000l\033[?25h\033[H\033[2J")
+        sys.stdout.write("\033[?1006l\033[?1000l\033[?25h\033]111\007\033[H\033[2J")  # 111: the usual background
         sys.stdout.flush()
     if restarting:
         restart(ui)
@@ -4542,7 +5610,7 @@ def process_key(ui, key, wakes):
 
 def _process_key(ui, key, wakes):
     if ui.confirm:
-        question, fn = ui.confirm
+        fn = ui.confirm[1]
         ui.confirm = None
         if key in ("y", "Y"):
             said = fn()
@@ -4579,9 +5647,12 @@ def _process_key(ui, key, wakes):
         if live and ui.prompt and ui.prompt["text"] != text_before:
             (ui.prompt.get("edited") or ui.search_edited)()
         return False
+    if ui.editor:
+        editor_key(ui, key)
+        return False
     if ui.mailbox:
         mb = ui.mailbox
-        page = max(1, shutil.get_terminal_size().lines - 10)
+        page = mb.get("page") or max(1, shutil.get_terminal_size().lines - 10)
         if key in ("j", "down"):
             ui.scroll_mail(3)
         elif key in ("k", "up"):
@@ -4596,8 +5667,26 @@ def _process_key(ui, key, wakes):
             mb["scroll"] = mb.get("total", 0)
         elif key == "i" and not mb["net"]:
             mb["net"], mb["scroll"] = True, 0
+        elif key == "H":
+            mb["raw"], mb["scroll"] = not mb.get("raw"), 0
+            mb["links"] = False
+        elif key == "l":
+            mb["links"], mb["raw"], mb["scroll"] = not mb.get("links"), False, 0
+        elif mb.get("links") and len(key) == 1 and key in "123456789":
+            links = ((_mail_info.get(mb["id"]) or {}).get("links") or {}).get("links") or []
+
+            def open_link(text):
+                if not re.fullmatch("[0-9]{1,4}", text) or not 1 <= int(text) <= len(links):
+                    return f"no link {text}"
+                link = links[int(text) - 1]
+                return f"opening {link['host']}" if cfg.open_url(link["url"]) else "couldn't open the browser"
+            if len(links) > 9:  # maybe two digits: Enter opens it
+                ui.prompt = {"label": "Open link", "text": key, "done": open_link}
+            else:
+                ui.say(open_link(key), 3)
         elif key == "h":
             mb["html"], mb["net"], mb["scroll"] = not (mail_html(mb["id"], mb["html"]) or mb["net"]), False, 0
+            mb["raw"] = mb["links"] = False
         elif key == "o":
             info = _mail_info.get(mb["id"]) or {}
             if info.get("source"):
@@ -4606,12 +5695,21 @@ def _process_key(ui, key, wakes):
                 with open(path, "w", encoding="utf-8") as f:
                     f.write(v.page_html(info["source"], info["cids"], network=True))
                 ui.say("opening it in the browser" if cfg.open_url("file://" + path) else "couldn't open the browser", 2)
-        elif key == "s":  # saved as shown; a mail shown as text is rendered first, if it has HTML
-            info = _mail_info.get(mb["id"]) or {}
-            if info.get("has_html") and RENDER_CMD and not (mail_html(mb["id"], mb["html"]) or mb["net"]):
-                mb["html"], mb["scroll"] = True, 0
-            mb["save"] = True
-            ui.say("saving…", 2)
+        elif key == "s":  # a PDF and the attachments; without a renderer the mail's text
+            if RENDER_CMD and mb["id"] not in _mail_info:
+                ui.say("still loading: s again in a moment", 2)
+            else:
+                ui.say("saving…", 20)
+                if RENDER_CMD:
+                    save_pdf_in_background(ui, wakes, mb)
+                else:
+                    mb["save"] = True
+        elif key == "A":
+            ui.mailbox = None
+            ui.say(archive_mail_in_background(ui, wakes, mb["id"], mb["subject"]) or "", 2)
+        elif key == "x":
+            ui.mailbox = None
+            ui.say(open_cleanup(mb["action"].get("from_addr", "")), 3)
         elif key == "f":
             ui.mailbox = None
             ui.say(perform(mb["action"], "full") or "", 2)
@@ -4621,7 +5719,7 @@ def _process_key(ui, key, wakes):
             def gone():
                 ui.mailbox = None
                 return delete_mail_in_background(ui, wakes, mid, subject)
-            ui.confirm = (f"Delete the mail (move it to the trash): {subject[:70]}?", gone)
+            ui.confirm = (f"Delete the mail (move it to the trash): {subject[:70]}?", gone, True)
         elif key in ("\033", "q"):
             ui.mailbox = None
         return False
@@ -4695,7 +5793,16 @@ def _process_key(ui, key, wakes):
             ui.logview = None  # back; it keeps streaming on its F-key
         return False
     key = key.lower() if key not in CASED_KEYS else key
-    if ui.zoom == "mail" and ui.preview_focus:  # in the preview: scroll it; Enter, d, o… still act on the mail
+    if key == "A":  # on a mail: archive it; elsewhere a missed Shift
+        action = ui.action() or {}
+        if not (action.get("message_id") and MAIL_VIEWER) or ui.pick:
+            key = "a"
+        else:
+            message = archive_mail_in_background(ui, wakes, action["message_id"], action.get("subject", ""))
+            if message:
+                ui.say(message, 2)
+            return False
+    if is_mail(ui.zoom) and ui.preview_focus:  # in the preview: scroll it; Enter, d, o… still act on the mail
         page = max(1, ui.preview_rows - 2)
         steps = {"j": 3, "down": 3, "k": -3, "up": -3, " ": page, "pgdn": page, "b": -page, "pgup": -page}
         if key in steps:
@@ -4713,7 +5820,7 @@ def _process_key(ui, key, wakes):
     if ui.pick and key in ("\033", "q"):
         ui.end_pick("cancelled")
         return False
-    if ui.zoom == "mail" and mail_search and key == "\033":  # out of the search, still in Mail
+    if is_mail(ui.zoom) and mail_search and key == "\033":  # out of the search, still in Mail
         globals()["mail_search"] = None
         ui.selected[2] = ui.offset[2] = 0
         return False
@@ -4836,6 +5943,8 @@ def handle(ui, key, wakes):
         action = ui.action()
         if action and action.get("zoom"):
             ui.toggle_zoom()
+        elif action and action.get("peek"):  # a meeting: who's invited; Enter in the box joins
+            ui.open_popup()
         elif action and action.get("outside"):
             start_move_into_kitty(ui, action, wakes)
         elif action and action.get("edit") and not action.get("open") and not action.get("task"):
@@ -4847,6 +5956,10 @@ def handle(ui, key, wakes):
             message = perform(action)
             if message:
                 ui.say(message, 3)
+    elif key == "u" and _last_done["kind"] == "link":
+        _last_done["kind"] = None
+        context.mark_link_done(_last_done["link"]["id"], done=False)
+        ui.say(f"back in Links: {_last_done['link']['title']}", 3)
     elif key == "u" and _last_done["kind"] == "triage":
         _last_done["kind"] = None
         title = context.unmark_triage_done()
@@ -4920,6 +6033,10 @@ def handle(ui, key, wakes):
             edit_file(*action["edit"])
         else:
             ui.say("e works on a task, snippet or quick note", 2)
+    elif key == "!":
+        editor_open(ui)
+    elif key == "x" and MAIL_VIEWER:
+        ui.say(open_cleanup((ui.action() or {}).get("from_addr", "")), 3)
     elif key == "z":
         ui.toggle_zoom()
     elif key == "s":
@@ -4928,7 +6045,11 @@ def handle(ui, key, wakes):
         perform(ui.action(), "worktree")
     elif key == "d":
         action = ui.action()
-        if action and action.get("triage_item"):
+        if action and action.get("mail_link"):
+            context.mark_link_done(action["mail_link"]["id"])
+            _last_done.update(kind="link", link=action["mail_link"])
+            ui.say("done (u takes it back)", 2)
+        elif action and action.get("triage_item"):
             context.mark_triage_done(action["triage_item"])
             _last_done["kind"] = "triage"
             ui.say("done — the next triage knows (u takes it back)", 3)
@@ -4946,12 +6067,18 @@ def handle(ui, key, wakes):
         elif action and action.get("task"):
             title, ref = action["task"], task_ref(action)
             ui.confirm = (f"Mark done and move to Done: {title[:80]}?", lambda: mark_task_done(ref))
-        elif action and action.get("reminder"):
-            rid, title = action["reminder"], action["reminder_title"]
+        elif action and action.get("item") and action["item"][0] == "reminders":
+            rid, title = action["item"][1], action["item_title"]
             ui.confirm = (f"Mark the reminder done: {title[:80]}?", lambda: complete_reminder(rid, title))
+        elif action and action.get("item"):
+            (key, rid), title = action["item"], action["item_title"]
+            if CUSTOM.get(key, {}).get("done"):
+                ui.confirm = (f"Mark done: {title[:80]}?", lambda: complete_custom(key, rid, title))
+            else:
+                ui.say(f"{SECTION_TITLES.get(key, key)} has no done command ([sections.{key}] done)", 3)
         elif action and action.get("message_id") and MAIL_VIEWER:
             mid, subject = action["message_id"], action.get("subject", "")
-            ui.confirm = (f"Delete the mail (move it to the trash): {subject[:70]}?", lambda: delete_mail_in_background(ui, wakes, mid, subject))
+            ui.confirm = (f"Delete the mail (move it to the trash): {subject[:70]}?", lambda: delete_mail_in_background(ui, wakes, mid, subject), True)
         else:
             ui.say("d works on a Needs-you item, task, reminder, mail, notification, snippet or quick note", 2)
     elif key == "D":
@@ -5022,5 +6149,7 @@ def handle(ui, key, wakes):
 if __name__ == "__main__":
     if sys.argv[1:] == ["--check"]:  # the restart's trial run: everything loaded, nothing started
         store()
+        for problem in LAYOUT_PROBLEMS:
+            print(problem, file=sys.stderr)
         sys.exit(0)
     main()

@@ -19,6 +19,7 @@ Whoever holds the lock on CONTEXT + ".lock" is the collector:
 `mausi context --watch` runs a collector on its own (a service, or for the Go
 port); a dashboard started next to it only reads.
 """
+import datetime
 import fcntl
 import glob
 import html
@@ -41,6 +42,8 @@ VERSION = 1
 BOARD_URL = cfg.get("board", "url").rstrip("/")
 JIRA_SITE = cfg.get("jira", "site").rstrip("/")
 CALENDAR_CMD = shlex.split(os.path.expanduser(cfg.get("commands", "calendar")))
+WEATHER_CMD = shlex.split(os.path.expanduser(cfg.get("commands", "weather")))
+WORD_CMD = shlex.split(os.path.expanduser(cfg.get("commands", "word")))
 MAIL_CMD = shlex.split(os.path.expanduser(cfg.get("commands", "mail")))
 REMINDERS_CMDS = cfg.reminders_commands()
 MAIL_SYNC_CMD = shlex.split(os.path.expanduser(cfg.get("mail", "sync")))
@@ -99,12 +102,12 @@ def mark_review_merges(data):
     return data
 
 
-def fetch_mail(hard=False):
+def fetch_mail(hard=False, cmd=MAIL_CMD):
     """The mail command's output: {"unread": [...], ...}."""
     try:
-        return cfg.clean(json.loads(run(MAIL_CMD, 60) or "")), None
+        return cfg.clean(json.loads(run(cmd, 60) or "")), None
     except (TypeError, json.JSONDecodeError):
-        return None, f"{MAIL_CMD[0]} failed"
+        return None, f"{cmd[0]} failed"
 
 
 def fetch_mail_sync(hard=False):
@@ -121,14 +124,16 @@ def fetch_mail_sync(hard=False):
     return {"at": start, "seconds": round(time.time() - start, 1)}, None
 
 
-def fetch_reminders(hard=False):
-    """The reminders commands' output merged: {"items": [...], "digests":
-    [{"title", "lines"}]}; each item knows its command ("source": its index),
-    items without an id or title are left out. One that fails leaves the
-    others' items, and an error."""
-    fields = ("id", "title", "group", "due", "priority", "note", "url")
+ITEM_FIELDS = ("id", "title", "detail", "group", "due", "priority", "note", "url", "bg", "more")
+
+
+def fetch_items(cmds, default_title):
+    """What item commands print (the reminders format, also [sections]),
+    merged: {"items": [...], "digests": [{"title", "lines"}]}; each item knows
+    its command ("source": its index), items without an id or title are left
+    out. One that fails leaves the others' items, and an error."""
     out, errors = {"items": [], "digests": []}, []
-    for n, cmd in enumerate(REMINDERS_CMDS):
+    for n, cmd in enumerate(cmds):
         name = os.path.basename(cmd[0])
         try:
             data = cfg.clean(json.loads(run(cmd, 60) or ""))
@@ -139,15 +144,43 @@ def fetch_reminders(hard=False):
         if not isinstance(items, list):
             errors.append(f"{name}: no items list")
             continue
+        if data.get("error"):  # the command's own complaint, shown with whatever items it has
+            errors.append(f"{name}: {str(data['error'])[:120]}")
         keep = [i for i in items if isinstance(i, dict) and i.get("id") and i.get("title")]
-        out["items"] += [dict({k: str(i.get(k) or "") for k in fields}, source=n) for i in keep]
+        out["items"] += [dict({k: str(i.get(k) or "") for k in ITEM_FIELDS}, source=n) for i in keep]
         if isinstance(data.get("digest"), list) and data["digest"]:  # what the command gives triage
-            out["digests"].append({"title": str(data.get("digest_title") or "Reminders"),
+            out["digests"].append({"title": str(data.get("digest_title") or default_title),
                                    "lines": [str(x) for x in data["digest"]]})
-    out["items"].sort(key=lambda r: (not r["due"], r["due"], r["group"], r["title"].lower()))
     if errors and not out["items"]:
         return None, "; ".join(errors)
     return out, ("; ".join(errors) or None)
+
+
+def fetch_reminders(hard=False):
+    """The reminders commands' output, due first."""
+    out, error = fetch_items(REMINDERS_CMDS, "Reminders")
+    if out:
+        out["items"].sort(key=lambda r: (not r["due"], r["due"], r["group"], r["title"].lower()))
+    return out, error
+
+
+def section_fetch(key, conf):
+    """The fetch for a [sections.<key>] section. triage = true: its items go
+    to triage too, unless the command hands over its own digest. One with a
+    mail folder gets that folder's mail, as fetch_mail's (to triage only with
+    links = true, and then only for its Links)."""
+    if conf["folder"]:
+        return lambda hard=False: fetch_mail(hard, conf["command"])
+
+    def fetch(hard=False):
+        out, error = fetch_items([conf["command"]], conf["title"])
+        if out and conf["triage"] and not out["digests"] and out["items"]:
+            out["digests"].append({"title": conf["title"], "lines": [
+                " · ".join(x for x in (i["title"], i["detail"], i["group"], i["due"] and f"due {i['due']}",
+                                       i["priority"] and f"priority {i['priority']}", i["url"]) if x)
+                for i in out["items"]]})
+        return out, error
+    return fetch
 
 
 def git(path, *args, timeout=5):
@@ -243,19 +276,52 @@ def fetch_projects(hard=False):
     return {"groups": groups}, None
 
 
+def calendar_days(start, stop):
+    """{date: <calendar command output>} for the days start..stop-1 from today."""
+    first = datetime.date.today()  # calendar days, so a DST change can't skip or repeat one
+    out = {}
+    for n in range(start, stop):
+        date = (first + datetime.timedelta(days=n)).isoformat()
+        try:
+            out[date] = cfg.clean(json.loads(run(CALENDAR_CMD + [date], 60) or ""))
+        except (TypeError, json.JSONDecodeError):  # shown as unknown, not as a free day
+            out[date] = {"events": [], "error": f"{os.path.basename(CALENDAR_CMD[0])} failed"}
+    return out
+
+
+def fetch_calendar_later(hard=False):
+    """{date: <calendar command output>} for the two weeks after fetch_calendar's
+    days: the zoomed Today fills a tall window with them."""
+    return calendar_days(7, 21), None
+
+
 def fetch_calendar(hard=False):
-    """{"today": <calendar command output>, "tomorrow": {...}}."""
-    tomorrow = time.strftime("%Y-%m-%d", time.localtime(time.time() + 86400))
-    try:
-        later = cfg.clean(json.loads(run(CALENDAR_CMD + [tomorrow], 60) or ""))
-    except (TypeError, json.JSONDecodeError):
-        later = {"events": []}
+    """{"today": <calendar command output>, "tomorrow": {...}, "week": {date: {...}}}:
+    week is the 5 days after tomorrow, for the zoomed Today."""
+    later = next(iter(calendar_days(1, 2).values()))
+    week = calendar_days(2, 7)
     try:
         today = cfg.clean(json.loads(run(CALENDAR_CMD, 60) or ""))
         today.setdefault("running", True)  # the command can say its source isn't running
     except (TypeError, json.JSONDecodeError):
-        return {"today": {"events": [], "synced": None}, "tomorrow": later}, f"{CALENDAR_CMD[0]} failed"
-    return {"today": today, "tomorrow": later}, None
+        return {"today": {"events": [], "synced": None}, "tomorrow": later, "week": week}, f"{CALENDAR_CMD[0]} failed"
+    return {"today": today, "tomorrow": later, "week": week}, None
+
+
+def fetch_weather(hard=False):
+    """The weather command's output: {"alerts": [{"day", "kind", "text"}], ...}."""
+    try:
+        return cfg.clean(json.loads(run(WEATHER_CMD, 60) or "")), None
+    except (TypeError, json.JSONDecodeError):
+        return None, f"{WEATHER_CMD[0]} failed"
+
+
+def fetch_word(hard=False):
+    """The word command's output: today's word (the command keeps it for the day)."""
+    try:
+        return cfg.clean(json.loads(run(WORD_CMD, 600) or "")), None
+    except (TypeError, json.JSONDecodeError):
+        return None, f"{WORD_CMD[0]} failed"
 
 
 KUBE_DIR = os.path.join(os.environ.get("XDG_RUNTIME_DIR") or cfg.CACHE_DIR, "mausi-kube")
@@ -683,9 +749,41 @@ def unmark_triage_done():
     return last["title"]
 
 
+LINKS_DONE = os.path.join(cfg.CACHE_DIR, "links-done.json")
+LINKS_KEEP = 14 * 86400  # a link nobody marked done goes after this long
+
+
+def links_done():
+    """{message id: when} of the Links entries marked done (d)."""
+    try:
+        with open(LINKS_DONE) as f:
+            done = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    return {k: at for k, at in done.items() if time.time() - at < 2 * LINKS_KEEP}
+
+
+def mark_link_done(message_id, done=True):
+    marks = links_done()
+    marks.pop(message_id, None)
+    if done:
+        marks[message_id] = time.time()
+    if not os.path.exists(LINKS_DONE):
+        os.close(os.open(LINKS_DONE, os.O_WRONLY | os.O_CREAT, 0o600))
+    cfg.write_atomic(LINKS_DONE, json.dumps(marks))
+
+
+def open_links(triage):
+    """Triage's links still to show: not marked done, not too old."""
+    done = links_done()
+    return [l for l in (triage or {}).get("links") or []
+            if l["id"] not in done and time.time() - l.get("first", 0) < LINKS_KEEP]
+
+
 def fetch_triage(hard=False):
     """What mausi-triage (Claude over this context) last said needs me:
-    {at, summary, items: [{title, why, urgency, source, ref, url}], error}.
+    {at, summary, items: [{title, why, urgency, source, ref, url}],
+    links: [{id, title, url, host, from, subject, date, first}], error}.
     Runs it when asked (hard) or when its answer is older than TRIAGE_EVERY."""
     try:
         with open(TRIAGE) as f:
@@ -739,6 +837,9 @@ SOURCES = {
     "board": (fetch_board, 60 if BOARD_URL else 180, cfg.BOARD),  # a command (e.g. gh) is slower: every 3 min
     "mail": (fetch_mail, 120, bool(MAIL_CMD)),
     "calendar": (fetch_calendar, 120, bool(CALENDAR_CMD)),
+    "calendar_later": (fetch_calendar_later, 1800, bool(CALENDAR_CMD)),  # a command a day: seldom
+    "weather": (fetch_weather, 1800, bool(WEATHER_CMD)),  # forecasts change slowly
+    "word": (fetch_word, 900, bool(WORD_CMD)),  # cached for the day: a new one soon after midnight
     "reminders": (fetch_reminders, 120, bool(REMINDERS_CMDS)),
     "mail_sync": (fetch_mail_sync, 300, bool(MAIL_SYNC_CMD)),
     "projects": (fetch_projects, 60, bool(cfg.config().get("projects"))),
@@ -749,6 +850,9 @@ SOURCES = {
     "triage": (fetch_triage, 60, bool(cfg.get("triage", "enabled"))),
     "standup": (fetch_standup, 60, bool(cfg.get("standup", "enabled")) and cfg.BOARD),
 }
+# [sections.<key>]: one source each, "section:<key>"
+CUSTOM_SECTIONS = cfg.custom_sections()
+SOURCES.update({f"section:{key}": (section_fetch(key, conf), conf["every"], True) for key, conf in CUSTOM_SECTIONS.items()})
 
 
 # --- the file ---------------------------------------------------------------

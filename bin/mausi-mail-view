@@ -9,7 +9,8 @@ Python 3.9+, standard library only.
 The render command is run as `COMMAND IN.html OUT.png --width CSS_PX
 --max-pixels N [--network]`: lay the page out that wide and shoot it whole as
 a PNG no taller (or wider) than N pixels; without --network nothing outside
-may load. The page it gets is already made safe here (scripts and redirects
+may load. With OUT.pdf it prints the page to a PDF instead (a renderer that
+can't: no file, and mausi saves the PNG). The page it gets is already made safe here (scripts and redirects
 out, a Content-Security-Policy that blocks remote content, frames and local
 files; cid: images inlined), and sets document.title to "H:<height>" once
 loaded, for renderers that need the height. Without --network the renderer
@@ -24,7 +25,8 @@ A mail whose text loses nothing (few images and tables) is shown as text;
 h switches to the rendered HTML and back.
 
 Keys: j/k or the wheel scroll, Space/b page, g/G top/bottom, i load the
-remote images (the sender then sees the mail was opened), d delete (asks),
+remote images (the sender then sees the mail was opened), d delete (asks;
+then, for list mail with a web unsubscribe link, whether to unsubscribe too),
 o open the HTML in the browser, q or Esc close.
 """
 import argparse
@@ -44,7 +46,9 @@ import subprocess
 import sys
 import tempfile
 import termios
+import textwrap
 import tty
+import unicodedata
 
 WIDTH = 820  # CSS pixels the mail is laid out in
 KITTY_MAX = 9990  # kitty refuses images taller (or wider) than 10000 pixels: the renderer's limit
@@ -84,6 +88,193 @@ def header(msg, name):
                 chunk = chunk.decode("utf-8", "replace")
         parts.append(chunk)
     return clean(re.sub(r"\s+", " ", "".join(parts)).strip())
+
+
+def mail_site(host):
+    """example.com for news.e.example.com (example.co.uk for a.example.co.uk):
+    close enough to tell a sender's own links from another company's."""
+    labels = host.lower().rstrip(".").split(".")
+    two_part = len(labels) >= 3 and len(labels[-1]) == 2 and labels[-2] in (
+        "co", "com", "org", "net", "ac", "gov", "edu", "or", "ne", "go", "gv", "gob", "gouv", "ltd", "plc", "nhs", "sch")
+    return ".".join(labels[-3:] if two_part else labels[-2:])
+
+
+def signed_unsubscribe(msg, server, site):
+    """Whether the sender's site signed the unsubscribe headers (RFC 8058): the
+    mail server ([mail] auth_server) found dmarc and dkim passing for it, and
+    each DKIM-Signature of that site covers List-Unsubscribe and
+    List-Unsubscribe-Post. Lets one click go to a mailing company's link
+    (SparkPost, Klaviyo …) the sender vouched for. Each header only once: a
+    signature covers the bottom copy, and the offer reads the top one."""
+    if any(len(msg.get_all(h) or []) != 1 for h in ("List-Unsubscribe", "List-Unsubscribe-Post")):
+        return False
+    sender = verified_sender(msg, server)
+    if not sender or mail_site(sender) != site:
+        return False
+    found = re.sub(r'"(?:\\.|[^"\\])*"', "", re.sub(r"\s+", " ", str((msg.get_all("Authentication-Results") or [""])[0])))
+    dkim = [p.strip().lower() for p in found.split(";") if p.strip().lower().startswith("dkim=")]
+    passed = [re.search(r"\bheader\.[id]=@?([a-z0-9.-]+)(?:\s|$)", d) for d in dkim if re.match(r"dkim=pass\b", d)]
+    if not any(m and mail_site(m.group(1)) == site for m in passed):
+        return False
+    signed = []
+    for sig in msg.get_all("DKIM-Signature") or []:
+        tags = dict(t.partition("=")[::2] for t in re.sub(r"\s+", "", str(sig)).lower().split(";") if "=" in t)
+        if mail_site(tags.get("d", "")) == site:
+            signed.append({"list-unsubscribe", "list-unsubscribe-post"} <= set(tags.get("h", "").split(":")))
+    return bool(signed) and all(signed)
+
+
+def unsubscribe_offer(msg, server=""):
+    """The mail's web List-Unsubscribe link, as {"url", "host", "site", "ours",
+    "one_click"}, or None. "ours": the link is on the sender's own site;
+    "one_click" (RFC 8058) only then, or when the sender's DKIM signature,
+    checked by server ([mail] auth_server), covers the unsubscribe headers. A
+    mailto: link alone is no offer: mausi doesn't send mail. (The dashboard
+    uses this too, after its d.)"""
+    import email.utils
+    import urllib.parse
+    links = [re.sub(r"\s+", "", u) for u in re.findall(r"<([^>]*)>", str(msg.get("List-Unsubscribe", "") or ""))]
+    url = next((u for u in links if u.lower().startswith("https://")), None) or next(
+        (u for u in links if u.lower().startswith("http://")), None)  # plain http too: some big senders use it
+    if not url:
+        return None
+    host = (urllib.parse.urlsplit(url).hostname or "").lower()
+    sender = email.utils.parseaddr(str(msg.get("From", "") or ""))[1].rpartition("@")[2].lower()
+    if not host or not sender or not re.fullmatch(r"[a-z0-9.-]+", host + sender):
+        return None
+    site = mail_site(sender)
+    ours = host == site or host.endswith("." + site)
+    post = re.sub(r"\s+", "", str(msg.get("List-Unsubscribe-Post", "") or "")).lower()
+    return {"url": url, "host": host, "site": site, "ours": ours,
+            "one_click": post == "list-unsubscribe=one-click" and (ours or signed_unsubscribe(msg, server, site))}
+
+
+def unsubscribe_question(offer):
+    how = "one click" if offer["one_click"] else "opens its page in the browser"
+    if not offer["ours"] and not offer["one_click"]:
+        how += f"; the link goes to {offer['host']}, not {offer['site']}"
+    return f"Deleted. Also unsubscribe from {offer['site']} ({how})?"
+
+
+def unsubscribe(offer, open_url):
+    """One click (a POST, no page) when the mail offers it, else its page via
+    open_url(url) -> bool. Returns what happened, to show."""
+    import urllib.request
+    if offer["one_click"]:
+        req = urllib.request.Request(offer["url"], data=b"List-Unsubscribe=One-Click", method="POST",
+                                     headers={"Content-Type": "application/x-www-form-urlencoded",
+                                              "User-Agent": "mausi"})
+        try:
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                if resp.status < 300:
+                    return f"unsubscribed from {offer['site']}"
+        except (OSError, ValueError):
+            pass  # its page, then
+    return (f"opening {offer['host']}'s unsubscribe page …" if open_url(offer["url"])
+            else f"couldn't open {offer['host']}'s unsubscribe page")
+
+
+def verified_sender(msg, server):
+    """The From domain, if the receiving mail server checked it (dmarc=pass in
+    the topmost Authentication-Results, which must name server, [mail]
+    auth_server: a sender can put in one of their own), else ""."""
+    import email.utils
+    senders = msg.get_all("From") or []
+    results = msg.get_all("Authentication-Results") or []
+    if len(senders) != 1 or not results:
+        return ""
+    addresses = email.utils.getaddresses([str(senders[0])])
+    domain = addresses[0][1].rpartition("@")[2].lower() if len(addresses) == 1 else ""
+    # The sender picks parts of this header (smtp.mailfrom): quoted text goes
+    # first, so it can't pass for a result of its own.
+    found = re.sub(r'"(?:\\.|[^"\\])*"', "", re.sub(r"\s+", " ", str(results[0])))
+    if not server or found.split(";")[0].strip().lower() != server.strip().lower():
+        return ""
+    dmarc = [p.strip().lower() for p in found.split(";") if p.strip().lower().startswith("dmarc=")]
+    if '"' in found or len(dmarc) != 1 or not re.match(r"dmarc=pass\b", dmarc[0]):
+        return ""
+    checked = re.search(r"\bheader\.from=([a-z0-9.-]+)(?:\s|$)", dmarc[0])
+    return domain if checked and domain and checked.group(1) == domain else ""
+
+
+def link_host(url):
+    """The host of a plain https link, else "". Strict, as browsers and urlsplit
+    read odd URLs (backslashes, user@host) differently."""
+    m = re.fullmatch(r"https://([a-z0-9-]+(?:\.[a-z0-9-]+)+)(?::443)?(?:[/?#][^\s\\\x00-\x20\x7f-\x9f]*)?", url, re.I)
+    return m.group(1).lower() if m else ""
+
+
+def mail_links(msg, sites=(), server=""):
+    """The mail's links worth trusting: {"links": [{"label", "url", "host"}],
+    "others": [hosts left out], "sender": the checked From domain or ""}.
+    Trusted: plain https, in a mail whose sender is verified, to the sender's
+    own site or one of sites ([mail] link_sites)."""
+    from html.parser import HTMLParser
+
+    class Anchors(HTMLParser):
+        def __init__(self):
+            super().__init__()
+            self.found, self.open = [], False
+
+        def handle_starttag(self, tag, attrs):
+            attrs = dict(attrs)
+            if tag == "a":
+                self.open = bool(attrs.get("href"))
+                if self.open:
+                    self.found.append([attrs["href"].strip(), "", attrs.get("title") or ""])
+            elif tag == "img" and self.open and attrs.get("alt"):
+                self.found[-1][2] = self.found[-1][2] or attrs["alt"]
+
+        def handle_endtag(self, tag):
+            if tag == "a":
+                self.open = False
+
+        def handle_data(self, data):
+            if self.open:
+                self.found[-1][1] += data
+
+    source, text, _ = body_parts(msg)
+    if source:
+        parser = Anchors()
+        parser.feed(source)
+        parser.close()
+        found = [(url, label.strip() or alt) for url, label, alt in parser.found]
+    else:
+        found = [(u.rstrip(".,;:!?)]'*"), "") for u in re.findall(r"https?://[^\s<>\"]+", text or "", re.I)]
+    sender = verified_sender(msg, server)
+    trusted = [s.lower().strip(".") for s in sites] + [mail_site(sender)] if sender else []
+    links, others, seen = [], [], set()
+    for url, label in found:
+        if not re.match(r"https?:", url, re.I) or url in seen:
+            continue
+        seen.add(url)
+        host = link_host(url)
+        if host and any(host == s or host.endswith("." + s) for s in trusted):
+            label = clean(re.sub(r"[\s​-‏‪-‮⁠-⁩﻿͏\xad]+", " ", label)).strip()
+            links.append({"label": label[:100] or "(no text)", "url": url, "host": host})
+        else:
+            m = re.match(r"https?://([a-z0-9.-]+)(?=[:/?#]|$)", url, re.I)
+            other = m.group(1).lower() if m else "(odd address)"
+            if other not in others:
+                others.append(other)
+    return {"links": links, "others": others, "sender": sender}
+
+
+def links_text(found, urls=False):
+    """mail_links' result as a numbered list."""
+    out = []
+    for n, link in enumerate(found["links"], 1):
+        out.append(f"{n:>3}  {link['label']}  ({link['host']})")
+        if urls:
+            out.append(f"     {link['url']}")
+    if not out:
+        out.append("No trusted links in this mail.")
+    if not found["sender"]:
+        out += ["", "The mail server ([mail] auth_server) didn't verify the sender, so no link is trusted."]
+    elif found["others"]:
+        out += ["", "Left out, not the sender's own site over https: " + ", ".join(found["others"][:12])
+                + (" …" if len(found["others"]) > 12 else "")]
+    return "\n".join(out)
 
 
 MARKUP_RE = re.compile(r"(?i)<(?:/?(?:html|div|p|span|strong|em|code|pre|h[1-6]|ul|ol|li|table|tr|td|details|summary)|br\s*/?|a\s+href=)[\s>/=]")
@@ -177,6 +368,47 @@ def page_html(source, cids, network=False):
     return f"<!doctype html><html><head>{head}</head><body>{source}{probe}</body></html>"
 
 
+def print_html(source, cids, headers, network=False):
+    """page_html for a PDF: the mail under its headers [(name, value)]."""
+    rows = "".join(f"<div><b>{html.escape(n)}:</b> {html.escape(v)}</div>" for n, v in headers)
+    top = ("<style>@page{margin:12mm}*{-webkit-print-color-adjust:exact;print-color-adjust:exact}"
+           "pre{white-space:pre-wrap}</style>"
+           "<div style='font:13px/1.5 sans-serif;color:#000;text-align:left;border-bottom:1px solid #999;"
+           f"padding-bottom:8px;margin-bottom:12px'>{rows}</div>")
+    return page_html(top + source, cids, network)
+
+
+def render_pdf(command, page, workdir, network=False):
+    """Path of the page as a PDF from the render command, or None."""
+    path, pdf = os.path.join(workdir, "print.html"), os.path.join(workdir, "mail.pdf")
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(page)
+    try:
+        subprocess.run(command + [path, pdf, "--width", str(WIDTH), "--max-pixels", str(KITTY_MAX)]
+                       + (["--network"] if network else []), capture_output=True, timeout=90)
+        with open(pdf, "rb") as f:
+            return pdf if f.read(5) == b"%PDF-" else None
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+
+
+def attachments(msg):
+    """[(file name, bytes)] of the mail's attachments (a forwarded mail as
+    .eml); pictures shown inside the mail aren't."""
+    if msg.is_multipart() and msg.get_content_type() != "message/rfc822":
+        return [a for part in msg.iter_parts() for a in attachments(part)]
+    name, attached = msg.get_filename(), msg.get_content_disposition() == "attachment"
+    if not (name or attached) or (msg.get("Content-ID") and not attached and msg.get_content_maintype() == "image"):
+        return []
+    if msg.get_content_type() == "message/rfc822":
+        data, name = msg.get_payload(0).as_bytes(), re.sub(r"(?i)(\.eml)?$", ".eml", name or "mail", count=1)
+    else:
+        data = msg.get_payload(decode=True) or b""
+    name = re.sub(r"[/\\:\x00-\x1f\x7f-\x9f\u200b-\u200f\u202a-\u202e\u2060-\u2069]+", "-", str(name or "attachment"))
+    stem, ext = os.path.splitext(name.strip(" .-") or "attachment")
+    return [(stem.encode("utf-8", "replace")[:70].decode("utf-8", "ignore") + ext[:12], data)]
+
+
 def render(command, page, workdir, network=False):
     """PNG of the page (path, pixel width, pixel height) from the render
     command, or None."""
@@ -201,6 +433,27 @@ def render(command, page, workdir, network=False):
     if w > 10000 or h > 10000:  # kitty wouldn't show it
         return None
     return png, w, h
+
+
+IMAGE_Z = -(1 << 30) - 1  # kitty: below cells with a background color, so ask_box covers the mail's image
+
+
+def ask_box(question, rows, cols, keys="y yes · any other key: no"):
+    """Escapes drawing the question in a box mid-screen."""
+    width = max(20, min(66, cols - 4))
+    # textwrap counts characters: a filler after each two-cell one (CJK, emoji) makes it count cells.
+    # (A line can end between the two, one cell too long: hence 7, not 6.)
+    padded = "".join(c + "\uffff" if unicodedata.east_asian_width(c) in "WF" else c for c in question)
+    lines = [line.replace("\uffff", "") for line in textwrap.wrap(padded, width - 7)]
+    lines += [""] * (4 - len(lines))  # the same size for short ones, so one box covers the last
+    top, left = max(1, (rows - len(lines) - 4) // 2), max(1, (cols - width) // 2 + 1)
+    color, edge = "\033[0;48;5;236;38;5;255m", "\033[0;1;48;5;236;38;5;220m"
+    out = [f"\033[{top};{left}H{edge}╭{'─' * (width - 2)}╮"]
+    for i, line in enumerate(["", *lines, keys[:width - 6]], 1):
+        out.append(f"\033[{top + i};{left}H{edge}│{color}{' ' * (width - 2)}{edge}│"
+                   f"\033[{top + i};{left + 3}H{color}{line}")
+    out.append(f"\033[{top + len(lines) + 3};{left}H{edge}╰{'─' * (width - 2)}╯\033[0m")
+    return "".join(out)
 
 
 class Screen:
@@ -277,7 +530,7 @@ def view(scr, msg, image, text, actions):
             slice_h = min(h - y, int(body_rows * per_row))
             shown = max(1, int(slice_h / per_row + 0.999))
             out.append(f"\033[{len(head) + 2};{left + 1}H\033_Ga=d,d=i,i={IMAGE_ID},q=2\033\\"
-                       f"\033_Ga=p,i={IMAGE_ID},x=0,y={y},w={w},h={slice_h},c={img_cols},r={shown},C=1,q=2\033\\")
+                       f"\033_Ga=p,i={IMAGE_ID},x=0,y={y},w={w},h={slice_h},c={img_cols},r={shown},z={IMAGE_Z},C=1,q=2\033\\")
         else:
             lines = [l for para in text.splitlines() for l in (wrap(para, cols) or [""])]
             total = len(lines)
@@ -330,10 +583,20 @@ def view(scr, msg, image, text, actions):
             actions["open"]()
             status = "  opened in the browser"
         elif k == "d":
-            scr.write(f"\033[{rows};1H\033[2K\033[1;33m Delete this mail (move it to the trash)? y/n \033[0m")
+            subject = header(msg, "Subject") or "(no subject)"
+            scr.write(ask_box(f"Delete the mail (move it to the trash): {subject[:70]}?", rows, cols))
             if scr.key() in ("y", "Y"):
+                scr.write(ask_box("deleting…", rows, cols, ""))
                 ok, said = actions["delete"]()
-                scr.write(f"\033[{rows};1H\033[2K {said}")
+                scr.write(ask_box(said, rows, cols, "" if ok else "any key: back to the mail"))
+                if ok and actions.get("unsubscribe"):
+                    offer = actions["unsubscribe"]
+                    scr.write(ask_box(unsubscribe_question(offer), rows, cols))
+                    if scr.key() in ("y", "Y"):
+                        scr.write(ask_box("unsubscribing…", rows, cols, ""))
+                        scr.write(ask_box(unsubscribe(offer, open_url), rows, cols, ""))
+                        select.select([scr.fd], [], [], 1.5)
+                    return
                 if ok:
                     select.select([scr.fd], [], [], 1.2)
                     return
@@ -341,6 +604,15 @@ def view(scr, msg, image, text, actions):
 
 
 RESET = "\033[0m"
+
+
+def open_url(url):
+    try:
+        subprocess.Popen(["open", url] if sys.platform == "darwin" else ["xdg-open", url],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        return True
+    except OSError:
+        return False
 
 
 def wrap(line, cols):
@@ -355,6 +627,7 @@ def main():
     i = argv.index("--")
     ap = argparse.ArgumentParser()
     ap.add_argument("--render", default="", help="the render command (mausi's [mail] render)")
+    ap.add_argument("--auth-server", default="", help="mausi's [mail] auth_server, for one-click unsubscribe")
     ap.add_argument("message_id", nargs="?")
     ap.add_argument("--id", help="the mail's Message-ID (also as the argument; --id= when it starts with -)")
     a = ap.parse_args(argv[:i])
@@ -375,7 +648,13 @@ def main():
         return d.returncode == 0, (said[-1] if said else f"exit {d.returncode}")[:120]
 
     actions = {"delete": delete}
-    plain = plain_enough(source, text)
+    try:
+        offer = unsubscribe_offer(msg, a.auth_server)
+    except Exception:  # noqa: BLE001 - an odd header mustn't stop the mail from showing
+        offer = None
+    if offer:
+        actions["unsubscribe"] = offer
+    plain =plain_enough(source, text)
     plain = clean(plain) if plain else plain
     with tempfile.TemporaryDirectory(prefix="mausi-mail-") as workdir:
         image = None
