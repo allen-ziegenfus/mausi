@@ -56,8 +56,9 @@ changes them (`read_layout`), and the `!` editor's `layout.json` in the state
 dir wins over that:
 
 - **Now** (F1): Today (calendar), Needs you, My work (my started tickets not
-  waiting on someone else, my non-draft PRs with failing checks or changes requested)
-  | Slack, Mail.
+  waiting on someone else, by status) | PRs needing attention (mine with
+  failing checks or changes requested, others' waiting on me, merged ones to
+  close in Jira), Slack, Mail.
 - **Work** (F2): You (break timer, active time, energy log), Standup, pinned
   tasks, Tasks, Sessions, Projects, Reminders, Word of the day, Notes, Links |
   Jira, PRs, Boards, Jira created by me, Recently closed, Notifications.

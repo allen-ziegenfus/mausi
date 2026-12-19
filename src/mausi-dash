@@ -1926,34 +1926,72 @@ def jira_lines(data, detail=False, width=None, which="assigned"):
     return lines
 
 
+def mine_needing_work(data):
+    """My PRs that need something from me: checks failing or changes asked
+    for. Drafts aren't ready for that yet, so they stay out."""
+    return [pr for pr in data.get("mine") or []
+            if not pr.get("draft") and (pr.get("ci") == "FAILURE" or pr.get("review") == "CHANGES_REQUESTED")]
+
+
 def mywork_lines(data, detail=False, width=None):
     """My work: tickets assigned to me that are started and not waiting on
     someone else (a status in [board] waiting_statuses or not_started_statuses
-    leaves one out), the ones in progress first, and my PRs that need
-    something from me: checks failing or changes asked for (drafts aren't
-    ready for that yet, so they stay out)."""
+    leaves one out), grouped by status, the ones in progress first. PRs are
+    in their own section (attention)."""
     if data.get("error"):
         return [(f"{BOLD}My work{RESET} {RED}{data['error']}{RESET}", None)]
-    waiting = set(cfg.get("board", "waiting_statuses") or ()) | set(cfg.get("board", "not_started_statuses") or ())
-    tickets = [i for i in data.get("jira") or [] if i.get("mine", True) and i["status"] not in waiting]
-    tickets.sort(key=lambda i: i["status"] not in ("In Progress", "In Development"))  # stable: the board's order otherwise
-    prs = []
-    for pr in data.get("mine") or []:
-        if pr.get("draft"):
-            continue
-        why = [w for w, on in (("checks failing", pr.get("ci") == "FAILURE"),
-                               ("changes requested", pr.get("review") == "CHANGES_REQUESTED")) if on]
-        if why:
-            prs.append((pr, why))
-    lines = [(f"{BOLD}My work{RESET} {DIM}({len(tickets)} tickets · {len(prs)} PRs need me · not started and drafts left out){RESET}", None)]
-    for i in tickets:
-        color = CYAN if i["status"] in ("In Progress", "In Development") else DIM
-        action = {**ticket_action(data, i["key"]), "detail": (f"{i['key']} · {i['status']}", i["summary"]), "issue": i["key"]}
-        lines.append((f" {sprint_mark(i)}{i['key']} {age(i)} {color}{i['status'][:14]:<14}{RESET} {i['summary']}", action))
-    for pr, why in prs:
-        text, action = pr_line(pr)
-        lines.append((f"{text}  {YELLOW}{', '.join(why)}{RESET}", action))
-    if not tickets and not prs:
+    skip = set(cfg.get("board", "waiting_statuses") or ()) | set(cfg.get("board", "not_started_statuses") or ())
+    tickets = [i for i in data.get("jira") or [] if i.get("mine", True) and i["status"] not in skip]
+    lines = [(f"{BOLD}My work{RESET} {DIM}({len(tickets)} tickets · not started and waiting ones left out){RESET}", None)]
+    groups = {}
+    for i in tickets:  # in the board's order within a status
+        groups.setdefault(i["status"], []).append(i)
+    first = ("In Progress", "In Development")
+    for status in sorted(groups, key=lambda st: (st not in first, st)):
+        color = CYAN if status in first else DIM
+        lines.append((f"  {color}{status}{RESET} {DIM}({len(groups[status])}){RESET}", None))
+        for i in groups[status]:
+            action = {**ticket_action(data, i["key"]), "detail": (f"{i['key']} · {i['status']}", i["summary"]), "issue": i["key"]}
+            lines.append((f"  {sprint_mark(i)}{i['key']} {age(i)} {i['summary']}", action))
+    if not tickets:
+        lines.append((f"  {DIM}nothing started that waits on you{RESET}", None))
+    return lines
+
+
+def attention_lines(data, detail=False, width=None):
+    """PRs needing attention: mine that need work, others' that wait on me
+    (review requested, mentions, my tickets), and merged ones whose ticket
+    is still open. Each group only when it has something."""
+    if data.get("error"):
+        return [(f"{BOLD}PRs needing attention{RESET} {RED}{data['error']}{RESET}", None)]
+    mine = mine_needing_work(data)
+    # Others' PRs that want me: a review request, a mention, my repo. One that
+    # is only here because it names my ticket (my own change forwarded or
+    # mirrored) waits on someone else; it stays in PRs on the Work page.
+    involved = [pr for pr in data.get("involved") or [] if any(not TICKET_RE.match(w) for w in pr.get("why") or [])]
+    done = {j["key"] for j in (data.get("recent") or {}).get("jira", [])}
+    to_close = [i for i in data.get("to_close") or [] if i.get("jira") not in done]
+    total = len(mine) + len(involved) + len(to_close)
+    lines = [(f"{BOLD}PRs needing attention{RESET} {DIM}({total}"
+              + (" · looking for others'…" if data.get("involved_loading") else "") + f"){RESET}"
+              + (f" {RED}{data['pr_error'][:60]}{RESET}" if data.get("pr_error") else ""), None)]
+    if mine:
+        lines.append((f"  {RED}Mine, needs work{RESET} {DIM}({len(mine)}){RESET}", None))
+        lines += [pr_line(pr) for pr in mine]
+    if involved:
+        lines.append((f"  {YELLOW}Others', waiting on me{RESET} {DIM}({len(involved)}){RESET}", None))
+        for pr in involved:
+            text, action = pr_line(pr)
+            lines.append((text + "  " + why_tag(pr), action))
+    if to_close:
+        lines.append((f"  {YELLOW}Merged, close in Jira{RESET} {DIM}({len(to_close)}){RESET}", None))
+        for i in to_close:
+            action = {"open": JIRA_BROWSE + i["jira"]} if i.get("jira") else {"open": BOARD_URL}
+            if i.get("jira"):
+                action.update(ticket=i["jira"], issue=i["jira"], repo="",
+                              detail=(f"{i['jira']} · merged, close in Jira", f"{i['title']}\nPR: {i.get('id') or '?'} (merged)"))
+            lines.append((f"  {YELLOW}●{RESET} {i['jira'] or ''} {i['title']}", action))
+    if not total:
         lines.append((f"  {DIM}nothing waits on you{RESET}", None))
     return lines
 
@@ -3625,6 +3663,8 @@ def _section_lines(name, rows, detail=False, width=None, history=False):
         return jira_lines(work, detail, width, which="created")
     if name == "mywork":
         return mywork_lines(work, detail, width)
+    if name == "attention":
+        return attention_lines(work, detail, width)
     if name == "recent":
         return recent_lines(work, detail, width)
     if name == "tasks":
@@ -3635,7 +3675,7 @@ def _section_lines(name, rows, detail=False, width=None, history=False):
 
 
 DEFAULT_LAYOUT = {"Now": ("today", "needs", "mywork"),  # F1: what's on now and what waits on me
-                  "Messages": ("slack", "mail"),
+                  "Messages": ("attention", "slack", "mail"),
                   "Work": ("you", "standup", "pinned", "tasks", "sessions", "projects", "reminders", "word", "notes", "links"),
                   "Board": ("jira", "prs", "boards", "jira_created", "recent", "notifications"),
                   "System": ("system", "top_cpu", "apps", "top_mem"),
@@ -3651,7 +3691,7 @@ DEFAULT_LAYOUT["Work"] += tuple(CUSTOM)  # [sections] not placed by [layout]: at
 # calendar and mail commands, and the notification log (Linux capture).
 _SOURCE = {"today": bool(cfg.get("commands", "calendar")), "word": bool(cfg.get("commands", "word")), "mail": bool(cfg.get("commands", "mail")),
            "reminders": bool(REMINDERS_CMD), "projects": bool(cfg.config().get("projects")),
-           "prs": cfg.BOARD, "boards": cfg.BOARD, "jira": cfg.BOARD, "mywork": cfg.BOARD, "jira_created": cfg.BOARD, "recent": cfg.BOARD,
+           "prs": cfg.BOARD, "boards": cfg.BOARD, "jira": cfg.BOARD, "mywork": cfg.BOARD, "attention": cfg.BOARD, "jira_created": cfg.BOARD, "recent": cfg.BOARD,
            "needs": bool(cfg.get("triage", "enabled")),
            "links": bool(cfg.get("triage", "enabled") and MAIL_CMD),
            "standup": bool(cfg.get("standup", "enabled")) and cfg.BOARD,
@@ -3752,7 +3792,7 @@ apply_layout(LAYOUT)
 LAYOUT_PROBLEMS += [f"[sections.{k}]: {k} is a built-in section; pick another name" for k in _CLASHES]
 LAYOUT_PROBLEMS += list(dict.fromkeys(cfg.SECTION_PROBLEMS))  # the collector may have read [sections] too
 SECTION_TITLES = {"you": "You", "today": "Today", "word": "Word of the day", "standup": "Standup", "needs": "Needs you", "links": "Links", "reminders": "Reminders", "projects": "Projects", "sessions": "Sessions", "docker": "Docker", "kube": "Kubernetes", "system": "System", "top_cpu": "Busiest processes", "top_mem": "Biggest processes", "apps": "Memory by program",
-                  "notifications": "Notifications", "slack": "Slack", "mail": "Mail", "notes": "Notes", "prs": "PRs", "boards": "Boards", "jira": "Jira: assigned to me", "mywork": "My work", "jira_created": "Jira: created by me", "recent": "Recently closed", "tasks": "Tasks",
+                  "notifications": "Notifications", "slack": "Slack", "mail": "Mail", "notes": "Notes", "prs": "PRs", "boards": "Boards", "jira": "Jira: assigned to me", "mywork": "My work", "attention": "PRs needing attention", "jira_created": "Jira: created by me", "recent": "Recently closed", "tasks": "Tasks",
                   "pinned": "Now (pinned tasks)"}
 SECTION_TITLES.update({k: c["title"] for k, c in CUSTOM.items() if k not in SECTION_TITLES})
 
