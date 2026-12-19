@@ -55,8 +55,8 @@ each with its own cursor. Every page but Tasks shows two views side by side;
 changes them (`read_layout`), and the `!` editor's `layout.json` in the state
 dir wins over that:
 
-- **Now** (F1): Today (calendar), Needs you, My work (my tickets not waiting
-  on someone else, my PRs with failing checks, changes requested or a draft)
+- **Now** (F1): Today (calendar), Needs you, My work (my started tickets not
+  waiting on someone else, my non-draft PRs with failing checks or changes requested)
   | Slack, Mail.
 - **Work** (F2): You (break timer, active time, energy log), Standup, pinned
   tasks, Tasks, Sessions, Projects, Reminders, Word of the day, Notes, Links |

@@ -70,6 +70,7 @@ url = ""                         # a local board serving /api/dash.json (PRs, Ji
 command = ""                     # or a command printing the same JSON, e.g. GitHub only, no server:
                                  #   "mausi-github --repo me/app --project me/1" (see bin/mausi-github)
 # waiting_statuses = ["In Review", "In Peer Review", "Blocked"]   # My work leaves out my tickets in these
+# not_started_statuses = ["Open", "To Do"]                         # and in these (not started)
 
 [jira]
 site = ""                        # e.g. "https://example.atlassian.net", for ticket links

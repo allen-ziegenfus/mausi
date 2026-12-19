@@ -1927,23 +1927,25 @@ def jira_lines(data, detail=False, width=None, which="assigned"):
 
 
 def mywork_lines(data, detail=False, width=None):
-    """My work: tickets assigned to me that aren't waiting on someone else
-    (a status in [board] waiting_statuses), the ones in progress first, and
-    my PRs that need something from me: checks failing, changes asked for,
-    or still a draft."""
+    """My work: tickets assigned to me that are started and not waiting on
+    someone else (a status in [board] waiting_statuses or not_started_statuses
+    leaves one out), the ones in progress first, and my PRs that need
+    something from me: checks failing or changes asked for (drafts aren't
+    ready for that yet, so they stay out)."""
     if data.get("error"):
         return [(f"{BOLD}My work{RESET} {RED}{data['error']}{RESET}", None)]
-    waiting = set(cfg.get("board", "waiting_statuses") or ())
+    waiting = set(cfg.get("board", "waiting_statuses") or ()) | set(cfg.get("board", "not_started_statuses") or ())
     tickets = [i for i in data.get("jira") or [] if i.get("mine", True) and i["status"] not in waiting]
     tickets.sort(key=lambda i: i["status"] not in ("In Progress", "In Development"))  # stable: the board's order otherwise
     prs = []
     for pr in data.get("mine") or []:
+        if pr.get("draft"):
+            continue
         why = [w for w, on in (("checks failing", pr.get("ci") == "FAILURE"),
-                               ("changes requested", pr.get("review") == "CHANGES_REQUESTED"),
-                               ("draft", pr.get("draft"))) if on]
+                               ("changes requested", pr.get("review") == "CHANGES_REQUESTED")) if on]
         if why:
             prs.append((pr, why))
-    lines = [(f"{BOLD}My work{RESET} {DIM}({len(tickets)} tickets · {len(prs)} PRs need me){RESET}", None)]
+    lines = [(f"{BOLD}My work{RESET} {DIM}({len(tickets)} tickets · {len(prs)} PRs need me · not started and drafts left out){RESET}", None)]
     for i in tickets:
         color = CYAN if i["status"] in ("In Progress", "In Development") else DIM
         action = {**ticket_action(data, i["key"]), "detail": (f"{i['key']} · {i['status']}", i["summary"]), "issue": i["key"]}

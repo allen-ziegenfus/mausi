@@ -97,6 +97,8 @@ DEFAULTS = {
         # My work leaves out my tickets in these statuses: they wait on someone else
         "waiting_statuses": ["In Review", "In Peer Review", "Ready for Product Review", "Blocked", "On Hold",
                              "Waiting", "Verified", "Ready for Release"],
+        # and these: not started yet
+        "not_started_statuses": ["Open", "To Do", "Backlog", "Selected for Development"],
     },
     "jira": {
         "site": "",                         # e.g. https://example.atlassian.net
