@@ -94,6 +94,9 @@ DEFAULTS = {
     "board": {
         "url": "",                          # a local work board serving /api/dash.json (PRs, Jira)
         "command": "",                      # or a command printing the same JSON (e.g. mausi-github); see board_get
+        # My work leaves out my tickets in these statuses: they wait on someone else
+        "waiting_statuses": ["In Review", "In Peer Review", "Ready for Product Review", "Blocked", "On Hold",
+                             "Waiting", "Verified", "Ready for Release"],
     },
     "jira": {
         "site": "",                         # e.g. https://example.atlassian.net
@@ -393,7 +396,7 @@ def reminders_commands():
 # The dashboard's own sections; a [sections.<key>] with one of these names is ignored.
 BUILTIN_SECTIONS = frozenset({"you", "today", "standup", "needs", "links", "reminders", "sessions", "projects", "pinned", "tasks",
                               "docker", "kube", "slack", "notifications", "mail", "notes", "prs", "boards", "jira",
-                              "jira_created", "recent", "word", "system", "top_cpu", "top_mem", "apps"})
+                              "jira_created", "recent", "word", "system", "top_cpu", "top_mem", "apps", "mywork"})
 
 
 SECTION_PROBLEMS = []  # [sections] entries custom_sections() had to leave out

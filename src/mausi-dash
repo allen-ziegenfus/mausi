@@ -139,8 +139,13 @@ VERSION = mausi_version()
 SAVE_DIR = os.path.expanduser(cfg.get("mail", "save_dir") or "~/Downloads")      # s in the mail box saves here
 PICKER = os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), "kitty", "picker.py")
 WORKTREE_CMD = shlex.split(os.path.expanduser(cfg.get("commands", "worktree")))  # [] = no w key
-VIEWS = ("Now", "Work")
-SYSTEM_VIEWS = ("System", "Containers")  # the System view's columns (v from the task view)
+# The pages, F1-F4 in this order (v goes to the next): each shows two views
+# side by side, except Tasks (the task list and the selected task's details).
+PAGE_ORDER = ("now", "work", "tasks", "system")
+PAGES = {"now": ("Now", "Messages"), "work": ("Work", "Board"), "tasks": None, "system": ("System", "Containers")}
+PAGE_TITLES = {"now": "Now", "work": "Work", "tasks": "Tasks", "system": "System"}
+PAGE_COLS = {"now": (0, 1), "work": (7, 8), "tasks": (3, 4), "system": (5, 6)}  # their columns in Ui.lines
+EDIT_PAGES = tuple(p for p in PAGE_ORDER if PAGES[p])  # the pages the ! editor lays out
 NOTIFICATIONS = cfg.data_path("notifications", "log", "notifications.jsonl")
 NOTIFY_WINDOW = 3 * 3600
 NOTIFY_MAX = 8
@@ -1921,6 +1926,36 @@ def jira_lines(data, detail=False, width=None, which="assigned"):
     return lines
 
 
+def mywork_lines(data, detail=False, width=None):
+    """My work: tickets assigned to me that aren't waiting on someone else
+    (a status in [board] waiting_statuses), the ones in progress first, and
+    my PRs that need something from me: checks failing, changes asked for,
+    or still a draft."""
+    if data.get("error"):
+        return [(f"{BOLD}My work{RESET} {RED}{data['error']}{RESET}", None)]
+    waiting = set(cfg.get("board", "waiting_statuses") or ())
+    tickets = [i for i in data.get("jira") or [] if i.get("mine", True) and i["status"] not in waiting]
+    tickets.sort(key=lambda i: i["status"] not in ("In Progress", "In Development"))  # stable: the board's order otherwise
+    prs = []
+    for pr in data.get("mine") or []:
+        why = [w for w, on in (("checks failing", pr.get("ci") == "FAILURE"),
+                               ("changes requested", pr.get("review") == "CHANGES_REQUESTED"),
+                               ("draft", pr.get("draft"))) if on]
+        if why:
+            prs.append((pr, why))
+    lines = [(f"{BOLD}My work{RESET} {DIM}({len(tickets)} tickets · {len(prs)} PRs need me){RESET}", None)]
+    for i in tickets:
+        color = CYAN if i["status"] in ("In Progress", "In Development") else DIM
+        action = {**ticket_action(data, i["key"]), "detail": (f"{i['key']} · {i['status']}", i["summary"]), "issue": i["key"]}
+        lines.append((f" {sprint_mark(i)}{i['key']} {age(i)} {color}{i['status'][:14]:<14}{RESET} {i['summary']}", action))
+    for pr, why in prs:
+        text, action = pr_line(pr)
+        lines.append((f"{text}  {YELLOW}{', '.join(why)}{RESET}", action))
+    if not tickets and not prs:
+        lines.append((f"  {DIM}nothing waits on you{RESET}", None))
+    return lines
+
+
 def recent_lines(data, detail=False, width=None):
     """PRs merged/closed and tickets done in the last couple of days."""
     if "recent" not in data and not data.get("error"):  # a board that doesn't send it
@@ -3586,6 +3621,8 @@ def _section_lines(name, rows, detail=False, width=None, history=False):
         return jira_lines(work, detail, width)
     if name == "jira_created":
         return jira_lines(work, detail, width, which="created")
+    if name == "mywork":
+        return mywork_lines(work, detail, width)
     if name == "recent":
         return recent_lines(work, detail, width)
     if name == "tasks":
@@ -3595,12 +3632,13 @@ def _section_lines(name, rows, detail=False, width=None, history=False):
     return []
 
 
-DEFAULT_LAYOUT = {"Now": ("you", "today", "word", "standup", "needs", "links", "reminders", "sessions", "projects", "pinned", "tasks"),
-                  "Work": ("slack", "notifications", "mail", "notes", "prs", "boards", "jira", "jira_created", "recent"),
-                  # the System view's two columns (F3)
+DEFAULT_LAYOUT = {"Now": ("today", "needs", "mywork"),  # F1: what's on now and what waits on me
+                  "Messages": ("slack", "mail"),
+                  "Work": ("you", "standup", "pinned", "tasks", "sessions", "projects", "reminders", "word", "notes", "links"),
+                  "Board": ("jira", "prs", "boards", "jira_created", "recent", "notifications"),
                   "System": ("system", "top_cpu", "apps", "top_mem"),
                   "Containers": ("docker", "kube")}
-LAYOUT_PAGES = (VIEWS, SYSTEM_VIEWS)  # the views shown side by side, for the ! editor
+LAYOUT_PAGES = tuple(PAGES[p] for p in EDIT_PAGES)  # the views shown side by side, page by page
 assert set(sum(DEFAULT_LAYOUT.values(), ())) == cfg.BUILTIN_SECTIONS
 assert set(DEFAULT_LAYOUT) == set(sum(LAYOUT_PAGES, ()))
 _CLASHES = [k for k in CUSTOM if k in cfg.BUILTIN_SECTIONS]
@@ -3611,7 +3649,7 @@ DEFAULT_LAYOUT["Work"] += tuple(CUSTOM)  # [sections] not placed by [layout]: at
 # calendar and mail commands, and the notification log (Linux capture).
 _SOURCE = {"today": bool(cfg.get("commands", "calendar")), "word": bool(cfg.get("commands", "word")), "mail": bool(cfg.get("commands", "mail")),
            "reminders": bool(REMINDERS_CMD), "projects": bool(cfg.config().get("projects")),
-           "prs": cfg.BOARD, "boards": cfg.BOARD, "jira": cfg.BOARD, "jira_created": cfg.BOARD, "recent": cfg.BOARD,
+           "prs": cfg.BOARD, "boards": cfg.BOARD, "jira": cfg.BOARD, "mywork": cfg.BOARD, "jira_created": cfg.BOARD, "recent": cfg.BOARD,
            "needs": bool(cfg.get("triage", "enabled")),
            "links": bool(cfg.get("triage", "enabled") and MAIL_CMD),
            "standup": bool(cfg.get("standup", "enabled")) and cfg.BOARD,
@@ -3632,8 +3670,8 @@ _LIMIT_DEFAULTS = {name: globals()[g] for name, g in _LIMIT_GLOBALS.items()}
 
 
 def read_layout(conf, where="[layout]"):
-    """[layout] (or the editor's file): per view ("Now", "Work", "System",
-    "Containers"), the sections
+    """[layout] (or the editor's file): per view ("Now", "Messages", "Work",
+    "Board", "System", "Containers"), the sections
     in order, each {name = "...", max = N, hidden = true} (max and hidden
     optional; a bare "name" works too). A view that isn't set keeps its
     default; a section left out of a set view is hidden at the end of its
@@ -3641,7 +3679,7 @@ def read_layout(conf, where="[layout]"):
     section once, problems)."""
     if not isinstance(conf, dict):
         full, problems = read_layout({})
-        return full, problems + [f"{where} should be a table: Now = [...], Work = [...], System = [...], Containers = [...]"]
+        return full, problems + [f"{where} should be a table of views: Now = [...], Messages = [...], …"]
     known = {n for names in DEFAULT_LAYOUT.values() for n in names}
     problems = [f"{where} {view}: no such view (views: {', '.join(DEFAULT_LAYOUT)})"
                 for view in conf if view not in DEFAULT_LAYOUT]
@@ -3712,7 +3750,7 @@ apply_layout(LAYOUT)
 LAYOUT_PROBLEMS += [f"[sections.{k}]: {k} is a built-in section; pick another name" for k in _CLASHES]
 LAYOUT_PROBLEMS += list(dict.fromkeys(cfg.SECTION_PROBLEMS))  # the collector may have read [sections] too
 SECTION_TITLES = {"you": "You", "today": "Today", "word": "Word of the day", "standup": "Standup", "needs": "Needs you", "links": "Links", "reminders": "Reminders", "projects": "Projects", "sessions": "Sessions", "docker": "Docker", "kube": "Kubernetes", "system": "System", "top_cpu": "Busiest processes", "top_mem": "Biggest processes", "apps": "Memory by program",
-                  "notifications": "Notifications", "slack": "Slack", "mail": "Mail", "notes": "Notes", "prs": "PRs", "boards": "Boards", "jira": "Jira: assigned to me", "jira_created": "Jira: created by me", "recent": "Recently closed", "tasks": "Tasks",
+                  "notifications": "Notifications", "slack": "Slack", "mail": "Mail", "notes": "Notes", "prs": "PRs", "boards": "Boards", "jira": "Jira: assigned to me", "mywork": "My work", "jira_created": "Jira: created by me", "recent": "Recently closed", "tasks": "Tasks",
                   "pinned": "Now (pinned tasks)"}
 SECTION_TITLES.update({k: c["title"] for k, c in CUSTOM.items() if k not in SECTION_TITLES})
 
@@ -3831,31 +3869,25 @@ def view_lines(view, rows):
 
 
 class Ui:
-    def __init__(self, view=0):
-        # The focused view: the column with the cursor when side by side, the
-        # view shown when the window is too narrow for both.
-        self.view = view if isinstance(view, int) else 0
-        # Per view: index of the selected row among the actionable ones, and
-        # the first body line shown.
-        # Index 2 is the zoomed section's full-screen view; 3 and 4 are the
-        # task view's list and the selected task's details.
-        self.selected = [0, 0, 0, 0, 0, 0, 0]
-        self.offset = [0, 0, 0, 0, 0, 0, 0]
-        self.lines = [[], [], [], [], [], [], []]
-        self.tasks = view == "tasks"  # the task view (v) instead of Now | Work
-        self.tview = 3  # its focused column
-        # The System view (v again; 5 and 6 are its columns): the machine,
-        # its processes, docker and every local Kubernetes cluster.
-        self.system = view == "system"
-        self.sview = 5
+    def __init__(self, view="now"):
+        self.page = view if view in PAGES else "now"  # the page on screen (PAGE_ORDER)
+        # Per page, the focused column: the one with the cursor when side by
+        # side, the one shown when the window is too narrow for both.
+        self.focus = {page: cols[0] for page, cols in PAGE_COLS.items()}
+        # Per column (PAGE_COLS; 2 is the zoomed section's full-screen view):
+        # index of the selected row among the actionable ones, and the first
+        # body line shown.
+        self.selected = [0] * 9
+        self.offset = [0] * 9
+        self.lines = [[] for _ in range(9)]
         # Log views (l on a pod or container), each on its own function key
-        # F4… in opening order: {"stream": LogStream, "top": first raw line
+        # F5… in opening order: {"stream": LogStream, "top": first raw line
         # shown, None = follow the end, "wrap": bool}. logview: the one on
         # screen (None: another view is); the rest keep streaming.
         self.logviews = []
         self.logview = None
         self.task_title = None  # the selected task, kept selected when the list reorders
-        self.pick = None  # a: {"what", "done": fn(task action) -> message, "back": (tasks, tview, zoom)} while picking a task
+        self.pick = None  # a: {"what", "done": fn(task action) -> message, "back": (page, tview, zoom)} while picking a task
         self.popup = None  # [title, text, action] while the detail box is open
         self.mailbox = None  # {"id", "subject", "from", "scroll", "net", "total"} while a mail is open
         self.popup_scroll = 0
@@ -3879,8 +3911,26 @@ class Ui:
     def say(self, message, secs=4):
         self.flash = (message, time.time() + secs)
 
+    @property
+    def tasks(self):
+        """The task view is on screen."""
+        return self.page == "tasks"
+
+    @property
+    def system(self):
+        return self.page == "system"
+
+    @property
+    def tview(self):
+        """The task view's focused column: 3 the list, 4 the details."""
+        return self.focus["tasks"]
+
+    @tview.setter
+    def tview(self, v):
+        self.focus["tasks"] = v
+
     def selected_line(self, v=None):
-        v = self.view if v is None else v
+        v = self.current() if v is None else v
         rows = [i for i, (_, action) in enumerate(self.lines[v]) if action]
         if not rows:
             return None
@@ -3888,7 +3938,7 @@ class Ui:
         return rows[self.selected[v]]
 
     def current(self):
-        return 2 if self.zoom else self.tview if self.tasks else self.sview if self.system else self.view
+        return 2 if self.zoom else self.focus[self.page]
 
     def move(self, delta):
         v = self.current()
@@ -3898,12 +3948,8 @@ class Ui:
     def wheel(self, delta, column):
         """Mouse wheel: move the cursor in the column under the pointer."""
         if not self.zoom and self.split:
-            if self.tasks:
-                self.tview = 3 if column <= self.split else 4
-            elif self.system:
-                self.sview = 5 if column <= self.split else 6
-            else:
-                self.view = 0 if column <= self.split else 1
+            left, right = PAGE_COLS[self.page]
+            self.focus[self.page] = left if column <= self.split else right
         self.move(delta)
 
     def switch(self, delta=1):
@@ -3911,17 +3957,13 @@ class Ui:
             self.preview_focus = True  # into the preview (Tab/h/Esc: back to the list)
         if self.zoom:
             return
-        if self.tasks:
-            self.tview = 4 if self.tview == 3 else 3
-        elif self.system:
-            self.sview = 6 if self.sview == 5 else 5
-        else:
-            self.view = (self.view + delta) % len(VIEWS)
+        left, right = PAGE_COLS[self.page]
+        self.focus[self.page] = right if self.focus[self.page] == left else left
 
     def start_pick(self, what, done):
         """a: show the task list to choose where the item goes."""
-        self.pick = {"what": what, "done": done, "back": (self.tasks, self.tview, self.zoom, self.system)}
-        self.tasks, self.tview, self.zoom, self.system = True, 3, None, False
+        self.pick = {"what": what, "done": done, "back": (self.page, self.tview, self.zoom)}
+        self.page, self.tview, self.zoom = "tasks", 3, None
         self.search = ""
 
     def search_key(self):
@@ -3939,24 +3981,24 @@ class Ui:
         self.searches[self.search_key()] = text
 
     def end_pick(self, message=None):
-        self.tasks, self.tview, self.zoom, self.system = self.pick["back"]  # back where a was pressed
+        self.page, self.tview, self.zoom = self.pick["back"]  # back where a was pressed
         self.pick = None
         if message:
             self.say(message, 5)
 
     def show_view(self, which):
-        """F1/F2/F3: Now | Work, Tasks or System, from anywhere (a zoom closes)."""
+        """F1-F4: a page (PAGE_ORDER), from anywhere (a zoom closes)."""
         if self.pick:
             return
         self.logview = None  # it keeps streaming on its F-key
         self.zoom, self.preview_focus = None, False
-        self.tasks, self.system = which == "tasks", which == "system"
+        self.page = which if which in PAGES else "now"
         self.search = ""
 
     def toggle_tasks(self):
-        """v: Now | Work → Tasks → System → Now | Work."""
+        """v: the next page, Now → Work → Tasks → System → Now."""
         if not self.zoom:
-            self.tasks, self.system = (True, False) if not (self.tasks or self.system) else (False, self.tasks)
+            self.page = PAGE_ORDER[(PAGE_ORDER.index(self.page) + 1) % len(PAGE_ORDER)]
             self.search = ""  # the view just opened starts unfiltered
 
     def action(self):
@@ -4050,7 +4092,7 @@ class Ui:
                 fetch_detail_async(pr_path(action["pr"]), force=True)
 
     def open_logs(self, action, previous=False, replace=None):
-        """l: a log view on the next free F-key (F4…), or the one already open
+        """l: a log view on the next free F-key (F5…), or the one already open
         for that pod or container (started again if its logs had ended);
         replace: the view whose stream this one takes over (p)."""
         self.popup = None
@@ -4122,7 +4164,7 @@ class Ui:
             self.logview = None
 
     def show_logs(self, key):
-        """F4…: the log view on that key."""
+        """F5…: the log view on that key."""
         i = LOG_FKEYS.index(key)
         if i < len(self.logviews):
             self.logview, self.popup = self.logviews[i], None
@@ -4135,8 +4177,7 @@ class Ui:
     def fkey_tabs(self):
         """The header's function-key list, with the log views."""
         on = self.logview
-        main = [("F1", "Now | Work", not (on or self.tasks or self.system)), ("F2", "Tasks", not on and self.tasks),
-                ("F3", "System", not on and self.system)]
+        main = [(f"F{n}", PAGE_TITLES[p], not on and self.page == p) for n, p in enumerate(PAGE_ORDER, 1)]
         logs = [(LOG_FKEYS[i].upper(), ("◂ " if lv["stream"].previous else "")
                  + lv["stream"].action.get("label", lv["stream"].action["name"])[:24]
                  + (" ⏸" if lv["stream"].paused else "" if lv["stream"].running else " ✓"), lv is on) for i, lv in enumerate(self.logviews)]
@@ -4476,17 +4517,13 @@ class Ui:
                 self.follow_mail(2)
         elif self.tasks:
             self.draw_tasks_lines(rows, width if not two else (width - 3) // 2)
-        elif self.system:
-            for v in (5, 6):
-                self.note_mail(v)
-            self.lines[5:7] = [view_lines(name, rows) for name in SYSTEM_VIEWS]
-            for v in (5, 6):
-                self.follow_mail(v)
         else:
-            for v in (0, 1):
+            cols = PAGE_COLS[self.page]
+            for v in cols:
                 self.note_mail(v)
-            self.lines[:2] = [view_lines(name, rows) for name in VIEWS]
-            for v in (0, 1):
+            for v, name in zip(cols, PAGES[self.page]):
+                self.lines[v] = view_lines(name, rows)
+            for v in cols:
                 self.follow_mail(v)
         if not self.zoom:
             self.mail_list = None
@@ -4500,15 +4537,15 @@ class Ui:
             tabs = f"{BOLD}{YELLOW}Attach {self.pick['what'][:60]} to which task?{RESET}"
             keys = "? keys · ↑↓/jk choose a task · / search · Enter attach · Enter on Unsorted = no task · Esc cancel"
         elif self.tasks and not self.zoom:
-            tabs = f"{BOLD}{CYAN}[Tasks]{RESET} {DIM}v/F3 system view · F1 Now | Work{RESET}"
+            tabs = self.page_tabs()
             keys = ("? keys · " + ("Tab/←→ column" if two else "Tab list/details")
                     + " · / search · ↑↓/jk move · Enter open · Space details · c chat · w worktree · d done · p pin · e edit"
-                    " · t new task · a attach to a task · n note to task (empty Enter pastes) · y verified · s shell in the task folder · v system view · r refresh · q quit")
+                    " · t new task · a attach to a task · n note to task (empty Enter pastes) · y verified · s shell in the task folder · v next page · r refresh · q quit")
         elif self.system and not self.zoom:
-            tabs = f"{BOLD}{CYAN}[System]{RESET} {DIM}v/F1 back to Now | Work · F2 tasks{RESET}"
+            tabs = self.page_tabs()
             keys = ("? keys · " + ("Tab/←→ column" if two else "Tab processes/containers")
                     + " · ↑↓/jk move · z zoom (every process, pod detail) · Space details"
-                    " · Enter on a cluster: k9s · Enter on a pod or container: its URL · l logs · Space describe · s shell (k9s on a cluster) · v/F1 back · r refresh · q quit")
+                    " · Enter on a cluster: k9s · Enter on a pod or container: its URL · l logs · Space describe · s shell (k9s on a cluster) · v next page · r refresh · q quit")
         elif self.zoom:
             tabs = f"{BOLD}{CYAN}[{SECTION_TITLES[self.zoom]}]{RESET} {DIM}full screen{RESET}"
             if self.query():
@@ -4517,9 +4554,7 @@ class Ui:
             keys = ("? keys · z/Esc/q back · / search · ↑↓/jk move · Enter open/copy · Space details · d done · u undo · p pin · +/- move"
                     " · c chat · t new task · a attach · o open mail · n note · b snippet · e edit · s shell · w worktree · r refresh")
         else:
-            tabs = "  ".join(f"{BOLD}{CYAN}[{name}]{RESET}" if i == self.view else f"{DIM}{name}{RESET}"
-                             for i, name in enumerate(VIEWS)) + f"  {DIM}v/F2 tasks · F3 system{RESET}" + (
-                                 f"  {DIM}· {VERSION}{RESET}" if VERSION else "")
+            tabs = self.page_tabs() + (f"  {DIM}· {VERSION}{RESET}" if VERSION else "")
             keys = "? keys · " + ("Tab/←→ column" if two else "Tab view") + (
                 " · ↑↓/jk move · Enter open/copy · z zoom · Space details · d done · u undo · p pin · +/- move"
                 " · L log energy · D dismiss all · c chat with Claude · t new task · a attach to a task · o open mail · n note · b snippet from clipboard · e edit · s shell · w worktree"
@@ -4536,6 +4571,11 @@ class Ui:
         else:
             keyline = f"{DIM}{keys}{RESET}"
         return tabs, keyline
+
+    def page_tabs(self):
+        """The header's pages, the one on screen marked: F1 Now  F2 Work …"""
+        return "  ".join(f"{BOLD}{CYAN}[F{n} {PAGE_TITLES[p]}]{RESET}" if p == self.page else f"{DIM}F{n} {PAGE_TITLES[p]}{RESET}"
+                         for n, p in enumerate(PAGE_ORDER, 1)) + f"  {DIM}v next{RESET}"
 
     def draw(self, rows):
         width, height = shutil.get_terminal_size()
@@ -4584,24 +4624,16 @@ class Ui:
             body = [f"{l}{DIM} │ {RESET}{r}" for l, r in zip(left, right)]
         elif self.tasks:
             body = self.column(self.tview, width, body_height, True)
-        elif self.system and two:
-            left_width = (width - 3) // 2
-            right_width = width - 3 - left_width
-            self.split = left_width + 1
-            left = self.column(5, left_width, body_height, self.sview == 5)
-            right = self.column(6, right_width, body_height, self.sview == 6)
-            body = [f"{l}{DIM} │ {RESET}{r}" for l, r in zip(left, right)]
-        elif self.system:
-            body = self.column(self.sview, width, body_height, True)
         elif two:
             left_width = (width - 3) // 2
             right_width = width - 3 - left_width
             self.split = left_width + 1
-            left = self.column(0, left_width, body_height, self.view == 0)
-            right = self.column(1, right_width, body_height, self.view == 1)
+            lc, rc = PAGE_COLS[self.page]
+            left = self.column(lc, left_width, body_height, self.current() == lc)
+            right = self.column(rc, right_width, body_height, self.current() == rc)
             body = [f"{l}{DIM} │ {RESET}{r}" for l, r in zip(left, right)]
         else:
-            body = self.column(self.view, width, body_height, True)
+            body = self.column(self.current(), width, body_height, True)
 
         overlay = ""
         if self.editor:
@@ -4624,15 +4656,15 @@ class Ui:
 
 
 # --- the layout editor (!) ---------------------------------------------------
-EDITOR_KEYS = "j/k move · Tab other column · v other page · space show/hide · J/K reorder · m to the next view · +/- rows · w save · r reset · Esc cancel"
+EDITOR_KEYS = "j/k move · Tab other column · v next page · space show/hide · J/K reorder · m to the next view · +/- rows · w save · r reset · Esc cancel"
 
 
 def editor_open(ui):
     copy = json.loads(json.dumps(LAYOUT))
-    page = 1 if ui.system else 0  # the page on screen: Now/Work or System/Containers
+    page = EDIT_PAGES.index(ui.page) if ui.page in EDIT_PAGES else 0  # the page on screen
     ui.editor = {"full": copy, "orig": json.loads(json.dumps(LAYOUT)), "page": page, "col": 0,
                  "row": {view: 0 for view in DEFAULT_LAYOUT}}
-    ui.show_view(("main", "system")[page])  # the page being edited is the one on screen
+    ui.show_view(EDIT_PAGES[page])  # the page being edited is the one on screen
 
 
 def editor_key(ui, key):
@@ -4652,8 +4684,8 @@ def editor_key(ui, key):
     elif key in ("\t", "backtab", "h", "l", "left", "right"):
         ed["col"] = 1 - ed["col"]
     elif key == "v":
-        ed["page"] = 1 - ed["page"]
-        ui.show_view(("main", "system")[ed["page"]])
+        ed["page"] = (ed["page"] + 1) % len(EDIT_PAGES)
+        ui.show_view(EDIT_PAGES[ed["page"]])
     elif key == " " and cur:
         cur["hidden"] = not cur["hidden"]
     elif key in ("J", "K") and cur:
@@ -4669,7 +4701,7 @@ def editor_key(ui, key):
         ed["row"][other] = at
         ed["page"] = next(p for p, page in enumerate(LAYOUT_PAGES) if other in page)
         ed["col"] = LAYOUT_PAGES[ed["page"]].index(other)
-        ui.show_view(("main", "system")[ed["page"]])
+        ui.show_view(EDIT_PAGES[ed["page"]])
     elif key in ("+", "=") and cur:
         cur["max"] = (cur["max"] or _LIMIT_DEFAULTS.get(cur["name"], 5) - 1) + 1
     elif key == "-" and cur:
@@ -4737,7 +4769,7 @@ def editor_box(ed, width, height):
         l, r = (col[i] if i < len(col) else "" for col in columns)
         body.append(f"{fit(l, col_width)} {DIM}│{RESET} {fit(r, col_width)}")
     keys = textwrap.wrap(EDITOR_KEYS, inner)
-    title = "Layout: " + ("main" if ed["page"] == 0 else "system") + " page"
+    title = f"Layout: the {PAGE_TITLES[EDIT_PAGES[ed['page']]]} page"
     top = f"{CYAN}╭─ {BOLD}{title}{RESET}{CYAN} " + "─" * max(0, box_width - 5 - len(title)) + f"╮{RESET}"
     lines = [top] + [f"{CYAN}│{RESET} {fit(x, inner)} {CYAN}│{RESET}" for x in body + [""] + [f"{DIM}{k}{RESET}" for k in keys]]
     lines.append(f"{CYAN}╰" + "─" * (box_width - 2) + f"╯{RESET}")
@@ -5296,10 +5328,10 @@ KEYS = {"\033[A": "up", "\033OA": "up", "\033[B": "down", "\033OB": "down",
         "\033[Z": "backtab", "\033[5~": "pgup", "\033[6~": "pgdn",
         # F1-F3 (xterm/kitty send ESC O P…; others ESC [ 11~…): straight to a view
         "\033OP": "f1", "\033[11~": "f1", "\033OQ": "f2", "\033[12~": "f2", "\033OR": "f3", "\033[13~": "f3",
-        # F4-F12: the log views (l), one key each, in the order they were opened
+        # F5-F12: the log views (l), one key each, in the order they were opened
         "\033OS": "f4", "\033[14~": "f4", "\033[15~": "f5", "\033[17~": "f6", "\033[18~": "f7",
         "\033[19~": "f8", "\033[20~": "f9", "\033[21~": "f10", "\033[23~": "f11", "\033[24~": "f12"}
-LOG_FKEYS = ("f4", "f5", "f6", "f7", "f8", "f9", "f10", "f11", "f12")
+LOG_FKEYS = ("f5", "f6", "f7", "f8", "f9", "f10", "f11", "f12")
 
 
 HELP = """Keys work with or without Shift, except C, D, L and (on a mail) A.
@@ -5307,12 +5339,13 @@ HELP = """Keys work with or without Shift, except C, D, L and (on a mail) A.
 Moving around
   ↑↓ / j k        move (mouse wheel too) · PgUp/PgDn ten rows
   Tab ←→ / h l    switch column
-  v               cycle the views: Now | Work → Tasks → System (CPU, memory, disks,
-                  the busiest processes, docker and every local Kubernetes cluster);
-                  in System, Enter or s on a cluster opens k9s on it
-  F1 / F2 / F3    straight to Now | Work / Tasks / System, from any view or zoom
+  v               the next page: Now (meetings, Needs you, My work | Slack, Mail)
+                  → Work (tasks, sessions, projects… | Jira, PRs, boards) → Tasks
+                  → System (CPU, memory, disks, the busiest processes | docker and
+                  every local Kubernetes cluster; Enter or s on a cluster opens k9s)
+  F1 F2 F3 F4     straight to Now / Work / Tasks / System, from any page or zoom
   l on a pod or container   its log view, full screen and following, on the next free
-                  key F4…F12 (the header lists them). Esc/q back (it keeps streaming;
+                  key F5…F12 (the header lists them). Esc/q back (it keeps streaming;
                   its F-key brings it back; after 10 minutes unseen it pauses, ⏸,
                   and catches up when shown) · x close · j/k scroll (pauses) · G follow
                   · w wrap · p previous run · d describe · e events · r restart · s shell
@@ -5513,7 +5546,7 @@ def restart_check(state):
 
 def restart(ui):
     """exec this script again, in the view that's open."""
-    view = "tasks" if ui.tasks else "system" if ui.system else VIEWS[ui.view].lower()
+    view = ui.page
     args, skip = [], False
     for a in sys.argv[1:]:  # everything but an earlier --view <name>
         if skip or a == "--view":
@@ -5524,11 +5557,11 @@ def restart(ui):
 
 
 def start_view():
-    """--view work/tasks: the view to start in."""
+    """--view now/work/tasks/system: the page to start on."""
     if "--view" in sys.argv[1:-1]:
-        name = sys.argv[sys.argv.index("--view") + 1].capitalize()
-        return name.lower() if name in ("Tasks", "System") else VIEWS.index(name) if name in VIEWS else 0
-    return 0
+        name = sys.argv[sys.argv.index("--view") + 1].lower()
+        return name if name in PAGES else "now"
+    return "now"
 
 
 ctx = None  # mausi_context.Context: the one place the data comes from
@@ -5853,7 +5886,7 @@ def _process_key(ui, key, wakes):
     if key in LOG_FKEYS and not (ui.prompt or ui.confirm or ui.mailbox):
         ui.show_logs(key)
         return False
-    if ui.logview and key not in ("f1", "f2", "f3", "?"):
+    if ui.logview and key not in ("f1", "f2", "f3", "f4", "?"):
         lv = ui.logview
         action = lv["stream"].action
         page = max(1, shutil.get_terminal_size().lines - 6)
@@ -6005,8 +6038,8 @@ def handle(ui, key, wakes):
             return ""
         ui.prompt = {"label": f"Note for “{title[:40]}” (empty Enter = paste clipboard):", "text": "",
                      "done": save_note, "empty_ok": True}
-    elif key in ("f1", "f2", "f3"):
-        ui.show_view({"f1": "main", "f2": "tasks", "f3": "system"}[key])
+    elif key in ("f1", "f2", "f3", "f4"):
+        ui.show_view(PAGE_ORDER[int(key[1:]) - 1])
     elif key == "v":
         ui.toggle_tasks()
     elif key == "?":

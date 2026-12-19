@@ -49,19 +49,23 @@ transcripts from `~/.claude/projects/`.
 
 ## Dashboard
 
-Three views, cycled with `v` or chosen with F1/F2/F3, each with its own cursor:
+Four pages, cycled with `v` or chosen with F1–F4 (log views take F5–F12),
+each with its own cursor. Every page but Tasks shows two views side by side;
+`DEFAULT_LAYOUT` in `mausi-dash` sets their sections, `[layout]` in the config
+changes them (`read_layout`), and the `!` editor's `layout.json` in the state
+dir wins over that:
 
-- **Main view** (F1): left column You (break timer, active time today and this
-  week, energy log), Today/Tomorrow (calendar), Sessions, Now (pinned tasks),
-  Tasks. Right column Slack, Notifications, Mail, Notes, PRs, Jira. The
-  default order is `DEFAULT_LAYOUT` in `mausi-dash`; `[layout]` in the config
-  changes it (`read_layout`), and the `!` editor's `layout.json` in the state
-  dir wins over that.
-- **Task view** (F2, `mausi_taskview.py`): the task list on the left (Unsorted,
+- **Now** (F1): Today (calendar), Needs you, My work (my tickets not waiting
+  on someone else, my PRs with failing checks, changes requested or a draft)
+  | Slack, Mail.
+- **Work** (F2): You (break timer, active time, energy log), Standup, pinned
+  tasks, Tasks, Sessions, Projects, Reminders, Word of the day, Notes, Links |
+  Jira, PRs, Boards, Jira created by me, Recently closed, Notifications.
+- **Tasks** (F3, `mausi_taskview.py`): the task list on the left (Unsorted,
   Now, Active, other tasks, Personal, a dimmed Done group), the selected task's
   notes, sessions, tickets, PRs, mail and Slack on the right. Its docstring has
   the linking rules and the workflow stages.
-- **System view** (F3): load, memory, disks and the busiest processes on the
+- **System** (F4): load, memory, disks and the busiest processes on the
   left; Docker containers and every local Kubernetes cluster on the right.
   Its columns are the `System` and `Containers` views of the same layout, so
   `[layout]` and `!` (on that page) set them too, and any section can go on
