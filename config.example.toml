@@ -79,7 +79,7 @@ enabled = false                  # before each standup a board names ("standup" 
                                  # drafts what to say from the board, task notes and PRs, or tells you there's no update
 lead_minutes = 30
 model = "sonnet"
-walk = []                        # standups that go through the board ticket by ticket (e.g. ["DT- Daily"]): their
+walk = []                        # standups that go through the board ticket by ticket (e.g. ["Team daily"]): their
                                  # draft also lists each of my tickets with its status, PRs and latest task note
 
 [review]

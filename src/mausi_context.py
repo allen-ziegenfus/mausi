@@ -408,8 +408,13 @@ def discover_clusters(containers, k3d):
                          "current": server is not None and contexts.get(current) == server})
         servers.add(server)
 
+    # One entry per server: the current context if it's one of them, else the first.
+    chosen = {}
     for ctx, server in contexts.items():
-        if server in servers or not local_server(server) or ctx.startswith("k3d-"):
+        if server not in chosen or ctx == current:
+            chosen[server] = ctx
+    for ctx, server in contexts.items():
+        if server in servers or not local_server(server) or ctx.startswith("k3d-") or chosen[server] != ctx:
             continue
         clusters.append({"name": ctx, "kind": "context", "args": ["--context", ctx], "server": server,
                          "running": None, "current": ctx == current})  # running: unknown until asked
@@ -446,7 +451,8 @@ def query_cluster(cluster):
         for rule in route["spec"].get("rules", []):
             for ref in rule.get("backendRefs", []):
                 if hosts and ref.get("name"):
-                    cluster["hosts"].setdefault(f"{ns}/{ref['name']}", hosts[0])
+                    # (a backendRef may name a service in another namespace)
+                    cluster["hosts"].setdefault(f"{ref.get('namespace') or ns}/{ref['name']}", hosts[0])
 
 
 def docker_stats():
@@ -560,12 +566,15 @@ def processes():
         name = stat[stat.index("(") + 1:stat.rindex(")")]
         rest = stat[stat.rindex(")") + 2:].split()
         pid, ticks, rss = int(pid_dir[6:]), int(rest[11]) + int(rest[12]), int(rest[21]) * PAGE
+        started = rest[19]  # field 22: a reused PID is another process
         if rss == 0 and not cmd:
             continue  # kernel threads
         seen.add(pid)
         prev = _cpu_prev.get(pid)
+        if prev and prev[2] != started:
+            prev = None
         cpu = round(100 * (ticks - prev[0]) / CLK_TCK / (now - prev[1]), 1) if prev and now > prev[1] else None
-        _cpu_prev[pid] = (ticks, now)
+        _cpu_prev[pid] = (ticks, now, started)
         procs.append({"pid": pid, "ppid": int(rest[1]), "uid": uid, "name": name, "cmd": cmd[:300], "rss": rss, "cpu": cpu})
     for pid in set(_cpu_prev) - seen:
         del _cpu_prev[pid]

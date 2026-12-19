@@ -849,15 +849,27 @@ def you_lines(detail=False, width=None):
     return lines
 
 
-def die_with_parent():
-    """In a child before exec (Linux): SIGTERM it when the dashboard dies,
-    even killed, so a log follower is never left running on its own. (A
-    normal quit or restart stops them itself: exec keeps the process.)"""
-    try:
-        import ctypes
-        ctypes.CDLL("libc.so.6", use_errno=True).prctl(1, signal.SIGTERM)  # PR_SET_PDEATHSIG
-    except (OSError, AttributeError):
-        pass
+SETPRIV = shutil.which("setpriv")  # util-linux (Linux)
+
+
+def die_with_parent(cmd):
+    """cmd, run so that it gets SIGTERM when the dashboard dies, even killed,
+    and a log follower is never left running on its own (Linux, with setpriv;
+    else cmd as it is). A normal quit or restart stops them itself (exec keeps
+    the process). setpriv sets it and execs cmd: no Python runs in the child,
+    where a lock another thread held at fork time could hang it."""
+    return [SETPRIV, "--pdeathsig", "TERM", "--", *cmd] if SETPRIV else list(cmd)
+
+
+# Terminal controls in log text, except colours (SGR): an escape sequence
+# (CSI, OSC, DCS…, or a lone ESC with the next char) or a C0/C1 control char.
+LOG_CONTROLS = re.compile(r"\033(?:\[[0-?]*[ -/]*[@-~]|[\]PX^_][^\007\033]*(?:\007|\033\\)?|.?)|[\000-\010\013-\037\177\x80-\x9f]")
+
+
+def clean_log(line):
+    """A log line safe to draw: its colours kept, every other control gone
+    (a container must not move the cursor, clear the screen or set the clipboard)."""
+    return LOG_CONTROLS.sub(lambda m: m.group(0) if ANSI.fullmatch(m.group(0)) else "", line)
 
 
 class LogStream:
@@ -876,9 +888,9 @@ class LogStream:
     def _start(self, cmd):
         self.running = True
         try:
-            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
-                                    text=True, errors="replace", bufsize=1, start_new_session=True,
-                                    preexec_fn=die_with_parent)
+            proc = subprocess.Popen(die_with_parent(cmd), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                    stdin=subprocess.DEVNULL, text=True, errors="replace", bufsize=1,
+                                    start_new_session=True)
         except OSError as e:
             self.proc, self.running = None, False
             self.lines.append(f"couldn't start {cmd[0]}: {e}")
@@ -889,7 +901,8 @@ class LogStream:
     def _read(self, proc):
         for line in proc.stdout:
             # kubectl --prefix: "[pod/<name>/<container>] " → "[<container>] "
-            self.lines.append(re.sub(r"^\[pod/[^/\]]+/", "[", line.rstrip("\n").replace("\r", "")).expandtabs(4))
+            line = clean_log(line.rstrip("\n").replace("\r", "").expandtabs(4))
+            self.lines.append(re.sub(r"^\[pod/[^/\]]+/", "[", line))
             self.total += 1
         code = proc.wait()
         if proc is not self.proc:  # resume() already started the next one
@@ -4143,39 +4156,77 @@ class Ui:
                 + " · t in a kitty tab")
         return tabs, keys
 
+    def log_rows(self, line, width):
+        """One log line as screen rows: wrapped by cells (w off: cut)."""
+        if not self.logview["wrap"] or visible_len(line) <= width:
+            return [fit(line, width)]
+        rows, cur, n = [], [], 0
+        for ch, w in cells(ANSI.sub("", line)):
+            if n + w > width and cur:
+                rows.append("".join(cur))
+                cur, n = [], 0
+            cur.append(ch)
+            n += w
+        rows.append("".join(cur))
+        return [fit(r, width) for r in rows]
+
     def logview_lines(self, width, height):
         """The log lines on screen: following, the last ones that fit; else
-        from lv["top"] down. Long lines wrap (w: or are cut)."""
+        from row lv["sub"] of line lv["top"] down. Long lines wrap (w: or are cut)."""
         lv = self.logview
+        lv["width"], lv["height"] = width, height
         raw = list(lv["stream"].lines)
-
-        def rows_of(line):
-            if not lv["wrap"] or visible_len(line) <= width:
-                return [fit(line, width)]
-            plain = ANSI.sub("", line)
-            return [fit(plain[i:i + width], width) for i in range(0, len(plain), width)]
         out = []
         if lv["top"] is None:
             i = len(raw) - 1
             while i >= 0 and len(out) < height:
-                out = rows_of(raw[i]) + out
+                out = self.log_rows(raw[i], width) + out
                 i -= 1
             out = out[-height:]
         else:
             lv["top"] = max(0, min(lv["top"], max(0, len(raw) - 1)))
             i = lv["top"]
-            while i < len(raw) and len(out) < height:
-                out += rows_of(raw[i])
+            while i < len(raw) and len(out) < height + lv.get("sub", 0):
+                out += self.log_rows(raw[i], width)
                 i += 1
-            out = out[:height]
+            out = out[lv.get("sub", 0):][:height]
         return out + [" " * width] * (height - len(out))
 
     def scroll_logs(self, delta, height=20):
+        """Move delta screen rows (a wrapped line is several); at the end it follows again."""
         lv = self.logview
-        n = len(lv["stream"].lines)
-        top = max(0, n - height) if lv["top"] is None else lv["top"]
-        top = max(0, top + delta)
-        lv["top"] = None if delta > 0 and top >= n - height else top
+        raw = list(lv["stream"].lines)
+        if not raw:
+            return
+        width, height = lv.get("width", 80), lv.get("height", height)
+        rows = lambda i: len(self.log_rows(raw[i], width))  # noqa: E731
+        if lv["top"] is None:  # following: start from the first row on screen
+            i, sub, seen = len(raw) - 1, 0, 0
+            while i > 0 and seen + rows(i) < height:
+                seen += rows(i)
+                i -= 1
+            sub = max(0, rows(i) - (height - seen))
+        else:
+            i, sub = min(lv["top"], len(raw) - 1), lv.get("sub", 0)
+        for _ in range(abs(delta)):
+            if delta > 0:
+                if sub + 1 < rows(i):
+                    sub += 1
+                elif i + 1 < len(raw):
+                    i, sub = i + 1, 0
+            elif sub > 0:
+                sub -= 1
+            elif i > 0:
+                i -= 1
+                sub = rows(i) - 1
+        left, j = rows(i) - sub, i + 1  # rows from here to the end, up to a screenful
+        while j < len(raw) and left <= height:
+            left += rows(j)
+            j += 1
+        if delta > 0 and left <= height:
+            lv["top"], lv["sub"] = None, 0
+        else:
+            lv["top"], lv["sub"] = i, sub
 
     def launch_logs(self, action, previous=False):
         """A kitty tab following a pod's or container's logs (kept open when
@@ -4221,6 +4272,7 @@ class Ui:
         pattern = re.compile(re.escape(find["query"]), re.I)
         hits = [i for i, line in enumerate(wrapped) if pattern.search(ANSI.sub("", line))]
         if hits:
+            find["at"] = min(find["at"], len(hits) - 1)  # fewer matches since (resized, new data)
             if find["jump"] is not None:
                 find["at"] = (find["at"] + find["jump"]) % len(hits)
                 find["jump"] = None
@@ -5788,7 +5840,7 @@ def _process_key(ui, key, wakes):
         if key in steps:
             ui.scroll_logs(steps[key], page)
         elif key == "g":
-            lv["top"] = 0
+            lv["top"], lv["sub"] = 0, 0
         elif key in ("G", "F", "end"):
             lv["top"] = None
         elif key in ("w", "W"):

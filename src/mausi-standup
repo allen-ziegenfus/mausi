@@ -270,9 +270,15 @@ def walks(board):
 
 
 def short_pr(ref):
-    """liferay-appsec/liferay-portal#3664 -> appsec#3664."""
-    owner, _, num = str(ref or "").partition("#")
-    return f"{owner.split('/')[0].removeprefix('liferay-')}#{num}" if num else str(ref or "")
+    """acme-web/acme-portal#123 -> web#123: the owner, without the part of
+    its name it shares with the repo's; acme/portal#123 -> acme#123."""
+    repo, _, num = str(ref or "").partition("#")
+    if not num:
+        return str(ref or "")
+    owner, _, name = repo.partition("/")
+    shared = os.path.commonprefix([owner, name])
+    shared = shared[:shared.rfind("-") + 1]  # whole words only: up to the last shared "-"
+    return f"{owner[len(shared):] or owner}#{num}"
 
 
 def not_forwarded(p):
@@ -287,7 +293,8 @@ def last_note(t):
     """A task's newest dated note, without its date."""
     for n in reversed(t.get("notes") or []):
         n = n[2:] if n.startswith("- ") else n
-        m = re.match(r"(\d{4}-\d{2}-\d{2})\b[^:]*:?\s*", n)
+        # "2026-12-19: text", "2026-12-19 14:05: text", "2026-12-19 — text" or "2026-12-19 text"
+        m = re.match(r"(\d{4}-\d{2}-\d{2})\b(?:[ T]\d{1,2}:\d{2}(?::\d{2})?)?\s*(?:[:—–-]\s*)?", n)
         if m:
             return n[m.end():]
     return ""
