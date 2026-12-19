@@ -174,6 +174,13 @@ Each of these is off until you configure it:
   shows all. Enter goes to the folder's session, or starts Claude there in a
   new tab, continuing its last conversation; s opens a shell. Plain folders
   work too, without the git part.
+  Parts of a monorepo are projects of their own with a table:
+  `work = [{repo = "~/src/mono", parts = ["services/api", "web/*"]}]`. Each part
+  shows the changes and last commit under its folder only; its worktrees are
+  the repo's checkouts that changed something there (uncommitted, or in a
+  commit of their own, not one from the main branch), each opened at the
+  same folder; its tasks are those linked to that folder, or to a worktree
+  that changed it.
 - **`[commands] calendar`**: a command that prints today's meetings as JSON:
   `{"events": [{"title", "start": "YYYY-MM-DDTHH:MM", "end", "allday", "location", "meet"}], "synced": "…"}`.
   It gets an optional `YYYY-MM-DD` argument for another day. Adds the Today section and meeting reminders.

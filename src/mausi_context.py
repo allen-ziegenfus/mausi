@@ -213,6 +213,53 @@ def folder_state(path):
     return out
 
 
+def part_state(top, sub):
+    """folder_state for sub, a folder inside the repo checked out at top (a
+    part of a monorepo): the branch is the checkout's, the changes and the
+    last commit only those under sub."""
+    path = os.path.join(top, sub)
+    out = {"path": path, "name": os.path.basename(sub.rstrip("/")), "git": True, "branch": "", "commit": "",
+           "changes": 0, "last": 0, "part": sub, "repo": os.path.basename(top)}
+    status = (git(top, "status", "--porcelain=v2", "--branch", "--", sub) or "").splitlines()
+    head = next((l[14:] for l in status if l.startswith("# branch.head ")), "")
+    oid = next((l[13:] for l in status if l.startswith("# branch.oid ")), "")
+    last = git(top, "log", "-1", "--format=%ct", "--", sub) if oid != "(initial)" else ""
+    out.update(branch="HEAD" if head == "(detached)" else "" if oid == "(initial)" else head,
+               commit=oid[:8] if oid != "(initial)" else "",
+               changes=sum(1 for l in status if not l.startswith("#")),
+               last=int(last) if last and last.isdigit() else 0)
+    if out["changes"] or not out["last"]:
+        out["last"] = max(out["last"], _mtime(path))
+    return out
+
+
+def part_worktrees(top, sub, listed):
+    """The repo's other checkouts that changed something under sub: uncommitted,
+    or in a commit of their own (one that no copy of the main checkout's branch
+    has, local or on any remote: a worktree started from a newer master doesn't
+    count master's commits). Each as part_state, at the same folder inside it."""
+    blocks = (git(top, "worktree", "list", "--porcelain") or "").split("\n\n")
+    trees = [os.path.realpath(l[9:]) for b in blocks for l in b.splitlines() if l.startswith("worktree ")]
+    if not trees:
+        return []
+    main = trees[0]  # the first one listed is the main checkout
+    branch = git(main, "symbolic-ref", "--quiet", "--short", "HEAD")
+    # What isn't a worktree's own: the main branch, here and on every remote; detached, its commit
+    exclude = ["--not", f"--remotes=*/{branch}", branch] if branch else ["--not", git(main, "rev-parse", "HEAD") or "HEAD"]
+
+    def check(wt):
+        if wt == top or wt in listed or not os.path.isdir(os.path.join(wt, sub)):
+            return None
+        state = part_state(wt, sub)
+        state["name"] = os.path.basename(wt)
+        if not state["changes"] and not git(wt, "rev-list", "-1", "HEAD", *exclude, "--", sub):
+            return None
+        return state
+    import concurrent.futures
+    with concurrent.futures.ThreadPoolExecutor(8) as pool:  # a monorepo can have dozens of worktrees
+        return [w for w in pool.map(check, trees) if w]
+
+
 def _mtime(path):
     try:
         entries = [os.path.join(path, n) for n in os.listdir(path) if n != ".git"]
@@ -247,17 +294,48 @@ def fetch_projects(hard=False):
     for name, patterns in (cfg.config().get("projects") or {}).items():
         if isinstance(patterns, str):
             patterns = [patterns]
-        paths = []
+        paths = []  # (folder, None) or (repo top, part inside it)
         for pat in patterns:
+            if isinstance(pat, dict):  # {repo = "~/src/mono", parts = ["services/api", "web/*"]}
+                top = os.path.realpath(os.path.expanduser(str(pat.get("repo", ""))))
+                parts = pat.get("parts") or []
+                for part in [parts] if isinstance(parts, str) else parts:
+                    for b in braces(os.path.join(top, str(part))):
+                        for g_ in sorted(glob.glob(b)):
+                            g_ = os.path.realpath(g_)
+                            if os.path.isdir(g_) and g_.startswith(top + os.sep) and (top, g_) not in paths:
+                                paths.append((top, g_))
+                continue
             for p in sorted(g for b in braces(os.path.expanduser(str(pat))) for g in glob.glob(b)):
                 p = os.path.realpath(p)
-                if os.path.isdir(p) and p not in paths:
-                    paths.append(p)
+                if os.path.isdir(p) and (p, None) not in paths:
+                    paths.append((p, None))
         groups.append({"name": name, "paths": paths})
-    listed = {p for g in groups for p in g["paths"]}
+    listed = {p for g in groups for p, part in g["paths"] if part is None}
+
+    def tasks_under(*folders):
+        """The tasks linked to one of folders or to a folder inside one."""
+        seen = {}
+        for target, ts in links.items():
+            if any(target == f or target.startswith(f + os.sep) for f in folders if f):
+                for t in ts:
+                    seen.setdefault(t["id"], t)
+        return list(seen.values())
+
     for g in groups:
         projects = []
-        for p in g.pop("paths"):
+        for p, part in g.pop("paths"):
+            if part is not None:  # a part of a monorepo: p is the repo, part the folder
+                sub = os.path.relpath(part, p)
+                state = part_state(p, sub)
+                state["tasks"] = tasks_under(part)
+                state["worktrees"] = part_worktrees(p, sub, listed)
+                for w in state["worktrees"]:
+                    root = w["path"][:-len(sub) - 1]
+                    w["tasks"] = links.get(root, []) + [t for t in tasks_under(w["path"])
+                                                         if t not in links.get(root, [])]
+                projects.append(state)
+                continue
             state = folder_state(p)
             state["tasks"] = links.get(p, [])
             state["worktrees"] = []
