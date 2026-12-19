@@ -49,7 +49,7 @@ transcripts from `~/.claude/projects/`.
 
 ## Dashboard
 
-Four pages, cycled with `v` or chosen with F1–F4 (log views take F5–F12),
+Five pages, cycled with `v` or chosen with F1–F5 (log views take F6–F12),
 each with its own cursor. Every page but Tasks shows two views side by side;
 `DEFAULT_LAYOUT` in `mausi-dash` sets their sections, `[layout]` in the config
 changes them (`read_layout`), and the `!` editor's `layout.json` in the state
@@ -69,6 +69,10 @@ dir wins over that:
   the linking rules and the workflow stages.
 - **System** (F4): load, memory, disks and the busiest processes on the
   left; Docker containers and every local Kubernetes cluster on the right.
+- **Sprints** (F5): the board's sprint boards (`scope = "sprint"` in the
+  board's boards.toml), one a column (`sprint1`, `sprint2`): the whole active
+  sprint with its days left, a done / in progress / to do bar, my open
+  tickets, everyone's open ones by status and who has them; z lists the done ones.
   Its columns are the `System` and `Containers` views of the same layout, so
   `[layout]` and `!` (on that page) set them too, and any section can go on
   either page.

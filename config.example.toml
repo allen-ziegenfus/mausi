@@ -21,10 +21,11 @@ github_user = ""                 # your GitHub login, for the PR lists
 # (zoom with z still shows all). A view left out keeps its default; a section
 # left out of a view you set isn't shown, and one you move to the other view
 # leaves that view's default. Sections whose source isn't set up stay hidden.
-# Views, two per page: Now and Messages (F1), Work and Board (F2), System and Containers (F4).
+# Views, two per page: Now and Messages (F1), Work and Board (F2), System and Containers (F4),
+# Sprints and More sprints (F5).
 # Sections: you today word standup needs mywork attention sprints links reminders sessions projects pinned
 # tasks slack notifications mail notes prs boards jira jira_created recent
-# system top_cpu apps top_mem docker kube
+# system top_cpu apps top_mem docker kube sprint1 sprint2
 # {name = "...", hidden = true} keeps a section's place but doesn't show it.
 # ! in the dashboard edits the layout on screen; what it saves (in
 # ~/.local/state/mausi/layout.json) is used instead of this until you reset it there.

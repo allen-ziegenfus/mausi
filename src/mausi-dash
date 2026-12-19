@@ -139,12 +139,13 @@ VERSION = mausi_version()
 SAVE_DIR = os.path.expanduser(cfg.get("mail", "save_dir") or "~/Downloads")      # s in the mail box saves here
 PICKER = os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), "kitty", "picker.py")
 WORKTREE_CMD = shlex.split(os.path.expanduser(cfg.get("commands", "worktree")))  # [] = no w key
-# The pages, F1-F4 in this order (v goes to the next): each shows two views
+# The pages, F1-F5 in this order (v goes to the next): each shows two views
 # side by side, except Tasks (the task list and the selected task's details).
-PAGE_ORDER = ("now", "work", "tasks", "system")
-PAGES = {"now": ("Now", "Messages"), "work": ("Work", "Board"), "tasks": None, "system": ("System", "Containers")}
-PAGE_TITLES = {"now": "Now", "work": "Work", "tasks": "Tasks", "system": "System"}
-PAGE_COLS = {"now": (0, 1), "work": (7, 8), "tasks": (3, 4), "system": (5, 6)}  # their columns in Ui.lines
+PAGE_ORDER = ("now", "work", "tasks", "system", "sprints")
+PAGES = {"now": ("Now", "Messages"), "work": ("Work", "Board"), "tasks": None, "system": ("System", "Containers"),
+         "sprints": ("Sprints", "More sprints")}
+PAGE_TITLES = {"now": "Now", "work": "Work", "tasks": "Tasks", "system": "System", "sprints": "Sprints"}
+PAGE_COLS = {"now": (0, 1), "work": (7, 8), "tasks": (3, 4), "system": (5, 6), "sprints": (9, 10)}  # their columns in Ui.lines
 EDIT_PAGES = tuple(p for p in PAGE_ORDER if PAGES[p])  # the pages the ! editor lays out
 NOTIFICATIONS = cfg.data_path("notifications", "log", "notifications.jsonl")
 NOTIFY_WINDOW = 3 * 3600
@@ -1999,6 +2000,83 @@ def sprint_lines(data, detail=False, width=None):
     return lines
 
 
+def sprint_board_lines(data, n, detail=False, width=None):
+    """The nth sprint board (boards.toml scope = "sprint") with its whole
+    active sprint: dates and days left, done / in progress / to do with a
+    bar, my open tickets, then everyone's open ones by status with who has
+    them. Done ones are counted; zoomed (z) they are listed too."""
+    if data.get("error"):
+        return []
+    boards = [b["jira"] for b in data.get("boards") or []
+              if (b.get("jira") or {}).get("scope") == "sprint" and b["jira"].get("sprint")]
+    if n > len(boards):
+        return [(f"{DIM}No sprint board #{n} (boards with scope = \"sprint\" in the board's boards.toml){RESET}", None)] if n == 1 else []
+    j = boards[n - 1]
+    sp, issues = j["sprint"], j.get("issues") or []
+    head = f"{BOLD}{j.get('name') or 'Sprint'}{RESET} {MAGENTA}{sp.get('name', '')}{RESET}"
+    when = ""
+    try:
+        start, end = datetime.date.fromisoformat(sp["start"][:10]), datetime.date.fromisoformat(sp["end"][:10])
+        today = datetime.date.today()
+        left = (end - today).days
+        when = (f"{start.strftime('%b %d')} – {end.strftime('%b %d')} · day {min((today - start).days + 1, (end - start).days + 1)}"
+                f" of {(end - start).days + 1} · " + (f"{left} day{'' if left == 1 else 's'} left" if left >= 0 else "ended"))
+    except (KeyError, TypeError, ValueError):
+        pass
+    cat = {"done": 0, "indeterminate": 0, "new": 0}
+    for i in issues:
+        cat[i.get("category") if i.get("category") in cat else "new"] += 1
+    total = len(issues) or 1
+    bar_w = 24
+    done_w = round(bar_w * cat["done"] / total)
+    prog_w = round(bar_w * cat["indeterminate"] / total)
+    bar = f"{GREEN}{'█' * done_w}{CYAN}{'█' * prog_w}{DIM}{'░' * max(0, bar_w - done_w - prog_w)}{RESET}"
+    lines = [(head, None)]
+    if when:
+        lines.append((f"  {DIM}{when}{RESET}", None))
+    lines.append((f"  {bar} {GREEN}{cat['done']} done{RESET} · {CYAN}{cat['indeterminate']} in progress{RESET}"
+                  f" · {cat['new']} to do {DIM}of {len(issues)}{RESET}", None))
+    if sp.get("goal"):
+        lines += sub(f"goal: {sp['goal']}", width, indent=2)
+
+    def row(i, who=True):
+        action = {**ticket_action(data, i["key"]), "detail": (f"{i['key']} · {i['status']} · {sp.get('name', '')}"
+                  + (f" · {i['assignee']}" if i.get("assignee") else ""), i["summary"]), "issue": i["key"]}
+        name = (i.get("assignee") or "—").split()[0][:10] if who else ""
+        mark = f"{MAGENTA}●{RESET}" if i.get("mine") else " "
+        return (f"  {mark}{i['key']} " + (f"{DIM}{name:<10}{RESET} " if who else "") + i["summary"], action)
+
+    open_ = [i for i in issues if i.get("category") != "done"]
+    mine = [i for i in open_ if i.get("mine")]
+    if mine:
+        lines.append(("", None))
+        lines.append((f"  {BOLD}Mine{RESET} {DIM}({len(mine)}){RESET}", None))
+        for i in mine:
+            text, action = row(i, who=False)
+            lines.append((f"{text}  {DIM}{i['status']}{RESET}", action))
+    groups = {}
+    for i in open_:
+        groups.setdefault(i["status"], []).append(i)
+    def stage(st):  # being worked on, then in review, then the other started ones, then to do
+        low = st.lower()
+        if groups[st][0].get("category") != "indeterminate":
+            return 3
+        return 0 if "progress" in low or "development" in low and "for development" not in low else 1 if "review" in low else 2
+    order = sorted(groups, key=lambda st: (stage(st), st))
+    for status in order:
+        color = CYAN if groups[status][0].get("category") == "indeterminate" else DIM
+        lines.append(("", None))
+        lines.append((f"  {color}{status}{RESET} {DIM}({len(groups[status])}){RESET}", None))
+        lines += [row(i) for i in groups[status]]
+    done = [i for i in issues if i.get("category") == "done"]
+    if done:
+        lines.append(("", None))
+        lines.append((f"  {GREEN}Done{RESET} {DIM}({len(done)}" + ("" if detail else " · z lists them") + f"){RESET}", None))
+        if detail:
+            lines += [row(i) for i in done]
+    return lines
+
+
 def attention_lines(data, detail=False, width=None):
     """PRs needing attention: mine that need work, others' that wait on me
     (review requested, mentions, my tickets), and merged ones whose ticket
@@ -3708,6 +3786,8 @@ def _section_lines(name, rows, detail=False, width=None, history=False):
         return attention_lines(work, detail, width)
     if name == "sprints":
         return sprint_lines(work, detail, width)
+    if name in ("sprint1", "sprint2"):
+        return sprint_board_lines(work, int(name[-1]), detail, width)
     if name == "recent":
         return recent_lines(work, detail, width)
     if name == "tasks":
@@ -3722,7 +3802,9 @@ DEFAULT_LAYOUT = {"Now": ("today", "needs", "mywork"),  # F1: what's on now and 
                   "Work": ("you", "standup", "pinned", "tasks", "sessions", "projects", "reminders", "word", "notes", "links"),
                   "Board": ("jira", "prs", "boards", "jira_created", "recent", "notifications"),
                   "System": ("system", "top_cpu", "apps", "top_mem"),
-                  "Containers": ("docker", "kube")}
+                  "Containers": ("docker", "kube"),
+                  "Sprints": ("sprint1",),  # F5: the board's sprint boards, one a column
+                  "More sprints": ("sprint2",)}
 LAYOUT_PAGES = tuple(PAGES[p] for p in EDIT_PAGES)  # the views shown side by side, page by page
 assert set(sum(DEFAULT_LAYOUT.values(), ())) == cfg.BUILTIN_SECTIONS
 assert set(DEFAULT_LAYOUT) == set(sum(LAYOUT_PAGES, ()))
@@ -3734,7 +3816,7 @@ DEFAULT_LAYOUT["Work"] += tuple(CUSTOM)  # [sections] not placed by [layout]: at
 # calendar and mail commands, and the notification log (Linux capture).
 _SOURCE = {"today": bool(cfg.get("commands", "calendar")), "word": bool(cfg.get("commands", "word")), "mail": bool(cfg.get("commands", "mail")),
            "reminders": bool(REMINDERS_CMD), "projects": bool(cfg.config().get("projects")),
-           "prs": cfg.BOARD, "boards": cfg.BOARD, "jira": cfg.BOARD, "mywork": cfg.BOARD, "attention": cfg.BOARD, "sprints": cfg.BOARD, "jira_created": cfg.BOARD, "recent": cfg.BOARD,
+           "prs": cfg.BOARD, "boards": cfg.BOARD, "jira": cfg.BOARD, "mywork": cfg.BOARD, "attention": cfg.BOARD, "sprints": cfg.BOARD, "sprint1": cfg.BOARD, "sprint2": cfg.BOARD, "jira_created": cfg.BOARD, "recent": cfg.BOARD,
            "needs": bool(cfg.get("triage", "enabled")),
            "links": bool(cfg.get("triage", "enabled") and MAIL_CMD),
            "standup": bool(cfg.get("standup", "enabled")) and cfg.BOARD,
@@ -3835,7 +3917,7 @@ apply_layout(LAYOUT)
 LAYOUT_PROBLEMS += [f"[sections.{k}]: {k} is a built-in section; pick another name" for k in _CLASHES]
 LAYOUT_PROBLEMS += list(dict.fromkeys(cfg.SECTION_PROBLEMS))  # the collector may have read [sections] too
 SECTION_TITLES = {"you": "You", "today": "Today", "word": "Word of the day", "standup": "Standup", "needs": "Needs you", "links": "Links", "reminders": "Reminders", "projects": "Projects", "sessions": "Sessions", "docker": "Docker", "kube": "Kubernetes", "system": "System", "top_cpu": "Busiest processes", "top_mem": "Biggest processes", "apps": "Memory by program",
-                  "notifications": "Notifications", "slack": "Slack", "mail": "Mail", "notes": "Notes", "prs": "PRs", "boards": "Boards", "jira": "Jira: assigned to me", "mywork": "My work", "attention": "PRs needing attention", "sprints": "Sprints", "jira_created": "Jira: created by me", "recent": "Recently closed", "tasks": "Tasks",
+                  "notifications": "Notifications", "slack": "Slack", "mail": "Mail", "notes": "Notes", "prs": "PRs", "boards": "Boards", "jira": "Jira: assigned to me", "mywork": "My work", "attention": "PRs needing attention", "sprints": "Sprints", "sprint1": "Sprint (the 1st sprint board)", "sprint2": "Sprint (the 2nd sprint board)", "jira_created": "Jira: created by me", "recent": "Recently closed", "tasks": "Tasks",
                   "pinned": "Now (pinned tasks)"}
 SECTION_TITLES.update({k: c["title"] for k, c in CUSTOM.items() if k not in SECTION_TITLES})
 
@@ -3962,11 +4044,11 @@ class Ui:
         # Per column (PAGE_COLS; 2 is the zoomed section's full-screen view):
         # index of the selected row among the actionable ones, and the first
         # body line shown.
-        self.selected = [0] * 9
-        self.offset = [0] * 9
-        self.lines = [[] for _ in range(9)]
+        self.selected = [0] * 11
+        self.offset = [0] * 11
+        self.lines = [[] for _ in range(11)]
         # Log views (l on a pod or container), each on its own function key
-        # F5… in opening order: {"stream": LogStream, "top": first raw line
+        # F6… in opening order: {"stream": LogStream, "top": first raw line
         # shown, None = follow the end, "wrap": bool}. logview: the one on
         # screen (None: another view is); the rest keep streaming.
         self.logviews = []
@@ -4072,7 +4154,7 @@ class Ui:
             self.say(message, 5)
 
     def show_view(self, which):
-        """F1-F4: a page (PAGE_ORDER), from anywhere (a zoom closes)."""
+        """F1-F5: a page (PAGE_ORDER), from anywhere (a zoom closes)."""
         if self.pick:
             return
         self.logview = None  # it keeps streaming on its F-key
@@ -4177,7 +4259,7 @@ class Ui:
                 fetch_detail_async(pr_path(action["pr"]), force=True)
 
     def open_logs(self, action, previous=False, replace=None):
-        """l: a log view on the next free F-key (F5…), or the one already open
+        """l: a log view on the next free F-key (F6…), or the one already open
         for that pod or container (started again if its logs had ended);
         replace: the view whose stream this one takes over (p)."""
         self.popup = None
@@ -4249,7 +4331,7 @@ class Ui:
             self.logview = None
 
     def show_logs(self, key):
-        """F5…: the log view on that key."""
+        """F6…: the log view on that key."""
         i = LOG_FKEYS.index(key)
         if i < len(self.logviews):
             self.logview, self.popup = self.logviews[i], None
@@ -5413,10 +5495,10 @@ KEYS = {"\033[A": "up", "\033OA": "up", "\033[B": "down", "\033OB": "down",
         "\033[Z": "backtab", "\033[5~": "pgup", "\033[6~": "pgdn",
         # F1-F3 (xterm/kitty send ESC O P…; others ESC [ 11~…): straight to a view
         "\033OP": "f1", "\033[11~": "f1", "\033OQ": "f2", "\033[12~": "f2", "\033OR": "f3", "\033[13~": "f3",
-        # F5-F12: the log views (l), one key each, in the order they were opened
+        # F6-F12: the log views (l), one key each, in the order they were opened
         "\033OS": "f4", "\033[14~": "f4", "\033[15~": "f5", "\033[17~": "f6", "\033[18~": "f7",
         "\033[19~": "f8", "\033[20~": "f9", "\033[21~": "f10", "\033[23~": "f11", "\033[24~": "f12"}
-LOG_FKEYS = ("f5", "f6", "f7", "f8", "f9", "f10", "f11", "f12")
+LOG_FKEYS = ("f6", "f7", "f8", "f9", "f10", "f11", "f12")
 
 
 HELP = """Keys work with or without Shift, except C, D, L and (on a mail) A.
@@ -5428,9 +5510,10 @@ Moving around
                   → Work (tasks, sessions, projects… | Jira, PRs, boards) → Tasks
                   → System (CPU, memory, disks, the busiest processes | docker and
                   every local Kubernetes cluster; Enter or s on a cluster opens k9s)
-  F1 F2 F3 F4     straight to Now / Work / Tasks / System, from any page or zoom
+                  → Sprints (each sprint board's whole active sprint, one a column)
+  F1 … F5         straight to Now / Work / Tasks / System / Sprints, from any page or zoom
   l on a pod or container   its log view, full screen and following, on the next free
-                  key F5…F12 (the header lists them). Esc/q back (it keeps streaming;
+                  key F6…F12 (the header lists them). Esc/q back (it keeps streaming;
                   its F-key brings it back; after 10 minutes unseen it pauses, ⏸,
                   and catches up when shown) · x close · j/k scroll (pauses) · G follow
                   · w wrap · p previous run · d describe · e events · r restart · s shell
@@ -5971,7 +6054,7 @@ def _process_key(ui, key, wakes):
     if key in LOG_FKEYS and not (ui.prompt or ui.confirm or ui.mailbox):
         ui.show_logs(key)
         return False
-    if ui.logview and key not in ("f1", "f2", "f3", "f4", "?"):
+    if ui.logview and key not in ("f1", "f2", "f3", "f4", "f5", "?"):
         lv = ui.logview
         action = lv["stream"].action
         page = max(1, shutil.get_terminal_size().lines - 6)
@@ -6123,7 +6206,7 @@ def handle(ui, key, wakes):
             return ""
         ui.prompt = {"label": f"Note for “{title[:40]}” (empty Enter = paste clipboard):", "text": "",
                      "done": save_note, "empty_ok": True}
-    elif key in ("f1", "f2", "f3", "f4"):
+    elif key in ("f1", "f2", "f3", "f4", "f5"):
         ui.show_view(PAGE_ORDER[int(key[1:]) - 1])
     elif key == "v":
         ui.toggle_tasks()
