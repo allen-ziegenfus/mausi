@@ -4186,6 +4186,8 @@ class Ui:
             out = out[-height:]
         else:
             lv["top"] = max(0, min(lv["top"], max(0, len(raw) - 1)))
+            if raw:  # w or a resize can leave fewer rows in that line than sub
+                lv["sub"] = min(lv.get("sub", 0), len(self.log_rows(raw[lv["top"]], width)) - 1)
             i = lv["top"]
             while i < len(raw) and len(out) < height + lv.get("sub", 0):
                 out += self.log_rows(raw[i], width)

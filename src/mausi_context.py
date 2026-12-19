@@ -499,10 +499,12 @@ def discover_clusters(containers, k3d):
     # One entry per server: the current context if it's one of them, else the first.
     chosen = {}
     for ctx, server in contexts.items():
+        if server in servers or not local_server(server) or ctx.startswith("k3d-"):
+            continue  # (only among the contexts this loop can add)
         if server not in chosen or ctx == current:
             chosen[server] = ctx
     for ctx, server in contexts.items():
-        if server in servers or not local_server(server) or ctx.startswith("k3d-") or chosen[server] != ctx:
+        if chosen.get(server) != ctx:
             continue
         clusters.append({"name": ctx, "kind": "context", "args": ["--context", ctx], "server": server,
                          "running": None, "current": ctx == current})  # running: unknown until asked
