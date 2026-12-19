@@ -233,19 +233,25 @@ def part_state(top, sub):
     return out
 
 
-def part_worktrees(top, sub, listed):
+def part_worktrees(top, sub, listed, bases=None):
     """The repo's other checkouts that changed something under sub: uncommitted,
     or in a commit of their own (one that no copy of the main checkout's branch
     has, local or on any remote: a worktree started from a newer master doesn't
-    count master's commits). Each as part_state, at the same folder inside it."""
+    count master's commits). bases: those branches instead of the main
+    checkout's, e.g. ["master", "master-temp"] when worktrees start from either.
+    Each as part_state, at the same folder inside it."""
     blocks = (git(top, "worktree", "list", "--porcelain") or "").split("\n\n")
     trees = [os.path.realpath(l[9:]) for b in blocks for l in b.splitlines() if l.startswith("worktree ")]
     if not trees:
         return []
     main = trees[0]  # the first one listed is the main checkout
-    branch = git(main, "symbolic-ref", "--quiet", "--short", "HEAD")
-    # What isn't a worktree's own: the main branch, here and on every remote; detached, its commit
-    exclude = ["--not", f"--remotes=*/{branch}", branch] if branch else ["--not", git(main, "rev-parse", "HEAD") or "HEAD"]
+    branches = list(bases or []) or [b for b in [git(main, "symbolic-ref", "--quiet", "--short", "HEAD")] if b]
+    # What isn't a worktree's own: the base branches, here and on every remote; detached, its commit.
+    # (Only refs that exist: rev-list fails on an unknown one, and that would hide every worktree.)
+    exclude = ["--not"] + [f"--remotes=*/{b}" for b in branches]
+    exclude += [b for b in branches if git(main, "rev-parse", "--verify", "--quiet", f"refs/heads/{b}")]
+    if not branches:
+        exclude.append(git(main, "rev-parse", "HEAD") or "HEAD")
 
     def check(wt):
         if wt == top or wt in listed or not os.path.isdir(os.path.join(wt, sub)):
@@ -257,7 +263,7 @@ def part_worktrees(top, sub, listed):
         return state
     import concurrent.futures
     with concurrent.futures.ThreadPoolExecutor(8) as pool:  # a monorepo can have dozens of worktrees
-        return [w for w in pool.map(check, trees) if w]
+        return sorted((w for w in pool.map(check, trees) if w), key=lambda w: -w["last"])  # the newest first
 
 
 def _mtime(path):
@@ -291,6 +297,7 @@ def fetch_projects(hard=False):
         for p in targets:
             links.setdefault(p, []).append({"id": t["id"], "title": t.get("title", "")})
     groups = []
+    bases = {}  # repo top -> its base branches ({base = [...]} in a parts entry)
     for name, patterns in (cfg.config().get("projects") or {}).items():
         if isinstance(patterns, str):
             patterns = [patterns]
@@ -298,6 +305,9 @@ def fetch_projects(hard=False):
         for pat in patterns:
             if isinstance(pat, dict):  # {repo = "~/src/mono", parts = ["services/api", "web/*"]}
                 top = os.path.realpath(os.path.expanduser(str(pat.get("repo", ""))))
+                base = pat.get("base") or []
+                if base:  # one entry's base counts for the repo's parts in every group
+                    bases[top] = [base] if isinstance(base, str) else [str(b) for b in base]
                 parts = pat.get("parts") or []
                 for part in [parts] if isinstance(parts, str) else parts:
                     for b in braces(os.path.join(top, str(part))):
@@ -329,7 +339,7 @@ def fetch_projects(hard=False):
                 sub = os.path.relpath(part, p)
                 state = part_state(p, sub)
                 state["tasks"] = tasks_under(part)
-                state["worktrees"] = part_worktrees(p, sub, listed)
+                state["worktrees"] = part_worktrees(p, sub, listed, bases.get(p))
                 for w in state["worktrees"]:
                     root = w["path"][:-len(sub) - 1]
                     w["tasks"] = links.get(root, []) + [t for t in tasks_under(w["path"])

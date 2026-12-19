@@ -175,7 +175,9 @@ Each of these is off until you configure it:
   new tab, continuing its last conversation; s opens a shell. Plain folders
   work too, without the git part.
   Parts of a monorepo are projects of their own with a table:
-  `work = [{repo = "~/src/mono", parts = ["services/api", "web/*"]}]`. Each part
+  `work = [{repo = "~/src/mono", parts = ["services/api", "web/*"]}]` (add
+  `base = ["main", "release"]` when worktrees start from other branches than
+  the main checkout's). Each part
   shows the changes and last commit under its folder only; its worktrees are
   the repo's checkouts that changed something there (uncommitted, or in a
   commit of their own, not one from the main branch), each opened at the

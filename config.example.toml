@@ -104,4 +104,4 @@ worktree = ""                    # creates or opens a ticket's worktree: <comman
 [projects]                       # the Projects section: group = [folders or globs]
 # personal = ["~/src/app", "~/src/tools-*"]
 # work = ["~/work/{api,web}"]
-# mono = [{repo = "~/work/mono", parts = ["services/api", "apps/*"]}]   # parts of one repo, each its own project
+# mono = [{repo = "~/work/mono", parts = ["services/api", "apps/*"], base = ["main"]}]   # parts of one repo, each its own project
