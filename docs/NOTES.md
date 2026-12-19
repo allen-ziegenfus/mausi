@@ -58,7 +58,8 @@ dir wins over that:
 - **Now** (F1): Today (calendar), Needs you, My work (my started tickets not
   waiting on someone else, by status) | PRs needing attention (mine with
   failing checks or changes requested, others' waiting on me, merged ones to
-  close in Jira), Slack, Mail.
+  close in Jira), Sprints (each active sprint with my tickets in it, not
+  started first), Slack, Mail.
 - **Work** (F2): You (break timer, active time, energy log), Standup, pinned
   tasks, Tasks, Sessions, Projects, Reminders, Word of the day, Notes, Links |
   Jira, PRs, Boards, Jira created by me, Recently closed, Notifications.

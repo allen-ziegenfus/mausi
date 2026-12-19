@@ -1958,6 +1958,47 @@ def mywork_lines(data, detail=False, width=None):
     return lines
 
 
+def sprint_lines(data, detail=False, width=None):
+    """Sprints: each active sprint my tickets are in (the board sends a
+    ticket's sprint name and end date), its days left, and my tickets in it:
+    not started first (committed to, nothing done yet), then in progress,
+    then those waiting on someone else. Only my tickets: the board doesn't
+    send the rest of the sprint."""
+    if data.get("error") or "jira" not in data:
+        return []
+    sprints = {}
+    for i in data["jira"]:
+        sp = i.get("sprint")
+        if sp and i.get("mine", True):
+            sprints.setdefault((sp.get("end") or "", sp["name"]), []).append(i)
+    if not sprints:
+        return []
+    not_started = set(cfg.get("board", "not_started_statuses") or ())
+    waiting = set(cfg.get("board", "waiting_statuses") or ())
+    rank = lambda i: 0 if i["status"] in not_started else 2 if i["status"] in waiting else 1  # noqa: E731
+    lines = [(f"{BOLD}Sprints{RESET} {DIM}({len(sprints)} active · my tickets in them){RESET}", None)]
+    today = datetime.date.today()
+    for (end, name), tickets in sorted(sprints.items()):
+        left = ""
+        if end:
+            try:
+                days = (datetime.date.fromisoformat(end[:10]) - today).days
+                left = f" · ends {end[5:10]} ({days} day{'' if days == 1 else 's'} left)" if days >= 0 else f" · ended {end[5:10]}"
+            except ValueError:
+                left = f" · ends {end}"
+        counts = {0: 0, 1: 0, 2: 0}
+        for i in tickets:
+            counts[rank(i)] += 1
+        summary = ", ".join(f"{n} {label}" for n, label in zip(counts.values(), ("not started", "in progress", "waiting")) if n)
+        lines.append((f"  {MAGENTA}◆ {name}{RESET}{DIM}{left} · {summary}{RESET}", None))
+        for i in sorted(tickets, key=rank):
+            color = YELLOW if rank(i) == 0 else CYAN if rank(i) == 1 else DIM
+            action = {**ticket_action(data, i["key"]), "detail": (f"{i['key']} · {i['status']} · {sprint_text(i)}", i["summary"]),
+                      "issue": i["key"]}
+            lines.append((f"    {i['key']} {color}{i['status'][:14]:<14}{RESET} {i['summary']}", action))
+    return lines
+
+
 def attention_lines(data, detail=False, width=None):
     """PRs needing attention: mine that need work, others' that wait on me
     (review requested, mentions, my tickets), and merged ones whose ticket
@@ -3665,6 +3706,8 @@ def _section_lines(name, rows, detail=False, width=None, history=False):
         return mywork_lines(work, detail, width)
     if name == "attention":
         return attention_lines(work, detail, width)
+    if name == "sprints":
+        return sprint_lines(work, detail, width)
     if name == "recent":
         return recent_lines(work, detail, width)
     if name == "tasks":
@@ -3675,7 +3718,7 @@ def _section_lines(name, rows, detail=False, width=None, history=False):
 
 
 DEFAULT_LAYOUT = {"Now": ("today", "needs", "mywork"),  # F1: what's on now and what waits on me
-                  "Messages": ("attention", "slack", "mail"),
+                  "Messages": ("attention", "sprints", "slack", "mail"),
                   "Work": ("you", "standup", "pinned", "tasks", "sessions", "projects", "reminders", "word", "notes", "links"),
                   "Board": ("jira", "prs", "boards", "jira_created", "recent", "notifications"),
                   "System": ("system", "top_cpu", "apps", "top_mem"),
@@ -3691,7 +3734,7 @@ DEFAULT_LAYOUT["Work"] += tuple(CUSTOM)  # [sections] not placed by [layout]: at
 # calendar and mail commands, and the notification log (Linux capture).
 _SOURCE = {"today": bool(cfg.get("commands", "calendar")), "word": bool(cfg.get("commands", "word")), "mail": bool(cfg.get("commands", "mail")),
            "reminders": bool(REMINDERS_CMD), "projects": bool(cfg.config().get("projects")),
-           "prs": cfg.BOARD, "boards": cfg.BOARD, "jira": cfg.BOARD, "mywork": cfg.BOARD, "attention": cfg.BOARD, "jira_created": cfg.BOARD, "recent": cfg.BOARD,
+           "prs": cfg.BOARD, "boards": cfg.BOARD, "jira": cfg.BOARD, "mywork": cfg.BOARD, "attention": cfg.BOARD, "sprints": cfg.BOARD, "jira_created": cfg.BOARD, "recent": cfg.BOARD,
            "needs": bool(cfg.get("triage", "enabled")),
            "links": bool(cfg.get("triage", "enabled") and MAIL_CMD),
            "standup": bool(cfg.get("standup", "enabled")) and cfg.BOARD,
@@ -3792,7 +3835,7 @@ apply_layout(LAYOUT)
 LAYOUT_PROBLEMS += [f"[sections.{k}]: {k} is a built-in section; pick another name" for k in _CLASHES]
 LAYOUT_PROBLEMS += list(dict.fromkeys(cfg.SECTION_PROBLEMS))  # the collector may have read [sections] too
 SECTION_TITLES = {"you": "You", "today": "Today", "word": "Word of the day", "standup": "Standup", "needs": "Needs you", "links": "Links", "reminders": "Reminders", "projects": "Projects", "sessions": "Sessions", "docker": "Docker", "kube": "Kubernetes", "system": "System", "top_cpu": "Busiest processes", "top_mem": "Biggest processes", "apps": "Memory by program",
-                  "notifications": "Notifications", "slack": "Slack", "mail": "Mail", "notes": "Notes", "prs": "PRs", "boards": "Boards", "jira": "Jira: assigned to me", "mywork": "My work", "attention": "PRs needing attention", "jira_created": "Jira: created by me", "recent": "Recently closed", "tasks": "Tasks",
+                  "notifications": "Notifications", "slack": "Slack", "mail": "Mail", "notes": "Notes", "prs": "PRs", "boards": "Boards", "jira": "Jira: assigned to me", "mywork": "My work", "attention": "PRs needing attention", "sprints": "Sprints", "jira_created": "Jira: created by me", "recent": "Recently closed", "tasks": "Tasks",
                   "pinned": "Now (pinned tasks)"}
 SECTION_TITLES.update({k: c["title"] for k, c in CUSTOM.items() if k not in SECTION_TITLES})
 
