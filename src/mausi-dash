@@ -5138,6 +5138,21 @@ def archive_mail_in_background(ui, wakes, message_id, subject):
     return None
 
 
+def new_claude(folder):
+    """C: a fresh Claude session in folder (default home) in a new kitty tab,
+    named for the folder, with Remote Control like the other Claude tabs."""
+    cwd = os.path.realpath(os.path.expanduser(folder or "~"))
+    if not os.path.isdir(cwd):
+        return f"no such folder: {folder}"
+    name = "~" if cwd == os.path.realpath(HOME) else os.path.basename(cwd)
+    r = subprocess.run(["kitty", "@", "launch", "--type=tab", "--tab-title", f"💬 {name}", "--cwd", cwd,
+                        "--var", f"claude_title={name}", "claude", "--remote-control", name],
+                       capture_output=True, text=True)
+    if r.returncode:
+        return f"couldn't open a tab: {(r.stderr.strip().splitlines() or ['kitty @ launch failed'])[-1][:80]}"
+    return f"new Claude session in {cwd.replace(HOME, '~', 1)}"
+
+
 def delete_mail_in_background(ui, wakes, message_id, subject):
     """delete_mail in a thread, so the dashboard keeps going: the key line
     says what's being deleted meanwhile and the mail's row shows ⏳."""
@@ -5285,7 +5300,7 @@ KEYS = {"\033[A": "up", "\033OA": "up", "\033[B": "down", "\033OB": "down",
 LOG_FKEYS = ("f4", "f5", "f6", "f7", "f8", "f9", "f10", "f11", "f12")
 
 
-HELP = """Keys work with or without Shift, except D, L and (on a mail) A.
+HELP = """Keys work with or without Shift, except C, D, L and (on a mail) A.
 
 Moving around
   ↑↓ / j k        move (mouse wheel too) · PgUp/PgDn ten rows
@@ -5319,6 +5334,8 @@ On the selected row
                   TASK.md, a task file's contents, else the text shown —
                   Esc/Space closes); on a task's file it shows the file
   c               chat with Claude about it (in its worktree, else the task folder)
+  C               a new Claude session, about nothing in particular: asks for the
+                  folder (Enter: your home), opens it in a new tab
   w               worktree for its ticket (created if needed)
   s               shell: in the task's folder, or in the container / pod
   e               edit: the task's TASK.md, a snippet or a quick note
@@ -5369,8 +5386,9 @@ Stages: PLAN ▸ DEV ▸ REVIEW ▸ FWD (forwarded to the final reviewer) ▸ VE
 
 # Keys work with or without Shift (a missed Shift never does something else),
 # except these: D (dismiss all) is the bigger version of d, and l already moves
-# right, so L (log energy) needs the Shift.
-CASED_KEYS = ("A", "D", "L", "R")
+# right, so L (log energy) needs the Shift, and C (a new Claude session) is
+# a different thing from c (chat about the selected item).
+CASED_KEYS = ("A", "C", "D", "L", "R")
 KEY_RE = re.compile(r"\033\[<[0-9;]*[mM]|\033\[[0-9;]*[~A-Za-z]|\033O[A-Z]|\033|.", re.S)
 # An escape sequence that hasn't ended yet, at the end of what was read.
 PARTIAL_RE = re.compile(rb"\033(?:\[<?[0-9;]*|O)?$")
@@ -6080,6 +6098,8 @@ def handle(ui, key, wakes):
     elif key == "R":
         ui.prompt = {"label": "New reminder (title [@list] [due today|tomorrow|YYYY-MM-DD]):", "text": "",
                      "done": add_reminder}
+    elif key == "C":
+        ui.prompt = {"label": "New Claude session in:", "text": "~", "done": new_claude}
     elif key == "n":
         def save_note(text):
             add_quick_note(text)
