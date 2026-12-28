@@ -41,6 +41,10 @@ due_minutes = 60                 # red, and the break window opens
 [energy]
 log = ""                         # a Markdown energy log, e.g. "~/notes/energy.md"; empty = off (L key)
 
+[hours]
+log = ""                         # TSV of hours per week (`tasks hours`), rewritten hourly by the dashboard; empty = off
+personal_sections = []           # e.g. ["Personal"]: tasks in sections starting with these count as personal, not work
+
 [notes]
 dir = "~/notes"                  # snippets.md and notes.md for the Notes section
 

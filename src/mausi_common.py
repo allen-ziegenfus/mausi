@@ -67,6 +67,11 @@ DEFAULTS = {
     "energy": {
         "log": "",                          # Markdown energy log (L key); empty = feature off
     },
+    "hours": {
+        "log": "",                          # TSV of hours per week (tasks hours); the dashboard rewrites it
+                                            # hourly; empty = off
+        "personal_sections": [],            # tasks in sections starting with one of these count as personal
+    },
     "notes": {
         "dir": "~/notes",                   # snippets.md and notes.md
     },

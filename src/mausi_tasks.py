@@ -738,6 +738,35 @@ def efforts(tasks=None, state=None):
     tasks = load_all() if tasks is None else tasks
     state = scan_sessions() if state is None else state
     every = load_all() if len(tasks) < 2 else tasks
+    owner = {}
+    for sid, tid in session_owners(state, every, tasks).items():
+        owner.setdefault(tid, []).append(state[sid])
+    out = {}
+    for t in tasks:
+        since = time.mktime(time.strptime(t["added"], "%Y-%m-%d")) if t.get("added") else 0
+        mine = [e for e in owner.get(t["id"], []) if (e.get("last") or 0) >= since]
+        merged = _merge((max(a, since), b) for e in mine for a, b in e["spans"] if b > since)
+        stamps = [max(e[k], since) for e in mine for k in ("first", "last") if e.get(k)]
+        out[t["id"]] = {"secs": sum(b - a for a, b in merged), "sessions": sum(1 for e in mine if e["msgs"]),
+                        "first": min(stamps) if stamps else None, "last": max(stamps) if stamps else None,
+                        "extra": float(t.get("extra_hours") or 0)}
+    return out
+
+
+def _merge(spans):
+    """Sorted, non-overlapping [[start, end]] from any (start, end) pairs."""
+    merged = []
+    for a, b in sorted(spans):
+        if merged and a <= merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], b)
+        else:
+            merged.append([a, b])
+    return merged
+
+
+def session_owners(state, every, tasks=None):
+    """{session id: task id} for the sessions that belong to a task (see efforts)."""
+    tasks = every if tasks is None else tasks
     resumed = {sid: t["id"] for t in every for sid in RESUME_RE.findall("\n".join(t.get("notes", [])))}
     root = project_dir(ROOT) + "-"
     keys = {}
@@ -757,22 +786,111 @@ def efforts(tasks=None, state=None):
         if not tid:
             tid = next((t for k, t in keys.items() if re.search(rf"-{re.escape(k)}(-|$)", d)), None)
         if tid:
-            owner.setdefault(tid, []).append(e)
+            owner[sid] = tid
+    return owner
+
+
+# Hours per week: how much I worked each week, for an honest weekly average.
+# Claude time comes from the session spans above, split by the task's section:
+# [hours] personal_sections count as personal, other tasks as work, sessions
+# with no task as "other". Computer and call time come from the activity log
+# mausi-activity writes (idle detection and the mic); single stretches longer
+# than ACTIVITY_CAP are cut there, since a missed idle or call-end mark (sleep,
+# a crash) would otherwise count a whole night.
+ACTIVITY_CAP = 3 * 3600
+
+
+def week_of(epoch):
+    """Epoch of local Monday 00:00 of the week epoch falls in."""
+    lt = time.localtime(epoch)
+    return time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday - lt.tm_wday, 0, 0, 0, 0, 0, -1))
+
+
+def _per_week(spans):
+    """{week epoch: seconds} of merged spans, split at week boundaries."""
     out = {}
-    for t in tasks:
-        since = time.mktime(time.strptime(t["added"], "%Y-%m-%d")) if t.get("added") else 0
-        mine = [e for e in owner.get(t["id"], []) if (e.get("last") or 0) >= since]
-        spans, merged = sorted((max(a, since), b) for e in mine for a, b in e["spans"] if b > since), []
-        for a, b in spans:
-            if merged and a <= merged[-1][1]:
-                merged[-1][1] = max(merged[-1][1], b)
-            else:
-                merged.append([a, b])
-        stamps = [max(e[k], since) for e in mine for k in ("first", "last") if e.get(k)]
-        out[t["id"]] = {"secs": sum(b - a for a, b in merged), "sessions": sum(1 for e in mine if e["msgs"]),
-                        "first": min(stamps) if stamps else None, "last": max(stamps) if stamps else None,
-                        "extra": float(t.get("extra_hours") or 0)}
+    for a, b in _merge(spans):
+        while a < b:
+            w = week_of(a)
+            nxt = week_of(w + 8 * 86400)
+            end = min(b, nxt)
+            out[w] = out.get(w, 0) + end - a
+            a = end
     return out
+
+
+def _activity_spans():
+    """(computer, calls): [(start, end)] from mausi-activity's log, each cut to ACTIVITY_CAP."""
+    try:
+        with open(os.path.join(cfg.STATE_DIR, "activity.log")) as f:
+            marks = [(int(p[0]), p[1]) for p in (line.split() for line in f) if len(p) == 2 and p[0].isdigit()]
+    except (OSError, ValueError):
+        return [], []
+    out = {"active": [], "call-start": []}
+    open_ = {}
+    ends = {"idle": "active", "call-end": "call-start"}
+    for when, mark in marks:
+        if mark in out:
+            open_.setdefault(mark, when)
+        elif mark in ends and ends[mark] in open_:
+            since = open_.pop(ends[mark])
+            if when > since:
+                out[ends[mark]].append((since, min(when, since + ACTIVITY_CAP)))
+    return out["active"], out["call-start"]
+
+
+def week_hours(tasks=None, state=None):
+    """[{week, work, personal, other, claude, computer, calls, days}] per week,
+    oldest first; hours as floats. week is the Monday (YYYY-MM-DD)."""
+    every = load_all() if tasks is None else tasks
+    state = scan_sessions() if state is None else state
+    personal = tuple(cfg.get("hours", "personal_sections") or ())
+    section = {t["id"]: t.get("section", "") for t in every}
+    owners = session_owners(state, every)
+    buckets = {"work": [], "personal": [], "other": []}
+    for sid, e in state.items():
+        tid = owners.get(sid)
+        kind = "other" if not tid else "personal" if section.get(tid, "").startswith(personal) and personal \
+            else "work"
+        buckets[kind] += [tuple(s) for s in e["spans"]]
+    work = _per_week(buckets["work"])
+    both = _per_week(buckets["work"] + buckets["personal"])
+    claude = _per_week(buckets["work"] + buckets["personal"] + buckets["other"])
+    computer, calls = _activity_spans()
+    computer, calls = _per_week(computer), _per_week(calls)
+    days = {}
+    for e in state.values():
+        for a, _ in e["spans"]:
+            days.setdefault(week_of(a), set()).add(time.strftime("%F", time.localtime(a)))
+    rows = []
+    for w in sorted(set(claude) | set(computer)):
+        h = lambda d: round(d.get(w, 0) / 3600, 1)  # noqa: E731
+        rows.append({"week": time.strftime("%F", time.localtime(w)), "work": h(work),
+                     "personal": round((both.get(w, 0) - work.get(w, 0)) / 3600, 1),
+                     "other": round((claude.get(w, 0) - both.get(w, 0)) / 3600, 1), "claude": h(claude),
+                     "computer": h(computer), "calls": h(calls), "days": len(days.get(w, ()))})
+    return rows
+
+
+HOURS_COLUMNS = ("week", "work", "personal", "other", "claude", "computer", "calls", "days")
+
+
+def save_hours_log(rows=None, min_age=3600):
+    """Write week_hours() to [hours] log as TSV (rewritten whole, since it is
+    derived), at most every min_age seconds. Returns the path, or None."""
+    path = cfg.path("hours", "log")
+    if not path:
+        return None
+    try:
+        if time.time() - os.path.getmtime(path) < min_age:
+            return None
+    except OSError:
+        pass
+    rows = week_hours() if rows is None else rows
+    lines = ["\t".join(HOURS_COLUMNS)] + ["\t".join(str(r[c]) for c in HOURS_COLUMNS) for r in rows]
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    write_atomic(path, "\n".join(lines) + "\n")
+    return path
 
 
 def day(epoch):

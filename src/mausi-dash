@@ -694,6 +694,7 @@ def activity_loop(wake):
             store().sync()  # TASK.md files edited by hand or by a Claude session
             store().link_worktrees()  # <task>/code/ links, e.g. to a worktree w just made
             store().scan_sessions()  # my message times per session, for each task's effort
+            store().save_hours_log()  # [hours] log: hours per week, at most hourly
         except Exception:  # noqa: BLE001
             pass
         for remind in (maybe_remind_meeting, lambda: maybe_remind_break(data)):

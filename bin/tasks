@@ -18,6 +18,8 @@
     tasks sync                     # regenerate the overview after editing TASK.md files
     tasks effort [T-12]           # time spent (from my messages in its Claude sessions) and timespan
     tasks spent T-12 1.5 [note]   # add time spent outside Claude, in hours
+    tasks hours [-w 12] [--save]  # hours per week: Claude time (work / personal / other), computer, calls;
+                                   # --save writes the [hours] log now
     tasks link                     # link worktrees into <task>/code/ (the dashboard does it every minute)
     tasks code T-12 [-p]          # write <task>/T-12.code-workspace and open it in VS Code (-p: print path only)
     tasks init                     # create an empty store (root folder + git repo)
@@ -86,6 +88,30 @@ def cmd_effort(args):
             total += secs
             print(f"{t['id']:<7} {store.hours(secs):>7}  {t['title'][:70]}")
     print(f"{'':<7} {store.hours(total):>7}  total")
+
+
+def cmd_hours(args):
+    rows = store.week_hours()
+    if args.save:
+        path = store.save_hours_log(rows, min_age=0)
+        print(f"saved {path}" if path else "no [hours] log set in config.toml", file=sys.stderr)
+    shown = rows[-args.weeks:]
+    print("week        work  pers  other claude   comp  calls days")
+    for r in shown:
+        print(f"{r['week']}  {r['work']:5.1f} {r['personal']:5.1f} {r['other']:5.1f} {r['claude']:6.1f}"
+              f" {r['computer']:6.1f} {r['calls']:6.1f} {r['days']:4}")
+    this_week = time.strftime("%F", time.localtime(store.week_of(time.time())))
+    done = [r for r in shown if r["week"] != this_week and r["claude"] >= 1]  # skip empty weeks (holidays)
+    if done:
+        def mid(xs):
+            xs = sorted(xs)
+            return xs[len(xs) // 2] if len(xs) % 2 else (xs[len(xs) // 2 - 1] + xs[len(xs) // 2]) / 2
+        for col in ("work", "claude", "computer"):
+            # computer time exists only since mausi-activity first ran: weeks before that aren't zero hours
+            xs = [r[col] for r in done if col != "computer" or r[col] > 0]
+            if xs:
+                print(f"{col:>8}: mean {sum(xs) / len(xs):4.1f}h, median {mid(xs):4.1f}h over {len(xs)} full weeks")
+        print("(full weeks: this week and weeks under 1h of Claude time, such as holidays, are left out)")
 
 
 def migrate(args):
@@ -187,6 +213,9 @@ def main():
     effort = sub.add_parser("effort")
     effort.add_argument("task", nargs="?")
     effort.add_argument("-a", "--all", action="store_true", help="done tasks too")
+    hours_ = sub.add_parser("hours")
+    hours_.add_argument("-w", "--weeks", type=int, default=12)
+    hours_.add_argument("--save", action="store_true")
     spent = sub.add_parser("spent")
     spent.add_argument("task")
     spent.add_argument("hours", type=float)
@@ -251,6 +280,8 @@ def main():
         print("regenerated" if store.sync() else "already up to date")
     elif args.cmd == "effort":
         cmd_effort(args)
+    elif args.cmd == "hours":
+        cmd_hours(args)
     elif args.cmd == "spent":
         t = need(args.task)
         store.spend(t, args.hours, " ".join(args.note))
