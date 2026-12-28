@@ -32,7 +32,7 @@ dashboard shows what piles up between one standup and the next.
     mausi-standup --print          # print the last drafts
     mausi-standup --board NAME --since 2026-11-25[T11:00]|3d
                                    # cover a longer window, when meetings moved or were skipped
-    mausi-standup --board NAME --task AZ-12 [--task AZ-13]
+    mausi-standup --board NAME --task T-12 [--task T-13]
                                    # count these tasks as the board's work
 
 [standup] in the config: enabled (the collector runs it every minute; it only
